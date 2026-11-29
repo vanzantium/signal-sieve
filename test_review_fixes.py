@@ -38,10 +38,25 @@ class Handoff(unittest.TestCase):
         self.assertEqual(row["matched_releases"][0]["release_id"],"other")
 
     def test_compare_rejects_partial_document(self):
-        doc=dict(text="a"*(MAX_TEXT_CHARS+1))
-        r=self.client.post("/api/v1/compare",json={"documents":[{"text":"first"},doc]})
-        self.assertEqual(r.status_code,413)
-        self.assertEqual(r.get_json()["error"],"text_too_long")
+        # RC11 (A5, run-27 gap 5) BEHAVIOR CHANGE: this test used to
+        # assert that compare 413s a document of MAX_TEXT_CHARS+1
+        # chars. That was the bug — analyze accepted 14,147 chars
+        # while compare rejected anything over 12,000, so the same
+        # document could be analyzed but not compared. Compare now
+        # chunks an over-long document (up to the MAX_TEXT_CHARS_KEYED
+        # absolute ceiling) and reports the chunking, instead of
+        # rejecting it; only a document over the absolute ceiling
+        # still 413s with text_too_long.
+        from app import MAX_TEXT_CHARS_KEYED
+        doc = dict(text="a" * (MAX_TEXT_CHARS + 1))
+        r = self.client.post("/api/v1/compare", json={"documents": [{"text": "first"}, doc]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.get_json()["chunked_documents"]), 1)
+        self.assertEqual(r.get_json()["chunked_documents"][0]["original_chars"], MAX_TEXT_CHARS + 1)
+        big = dict(text="a" * (MAX_TEXT_CHARS_KEYED + 1))
+        r = self.client.post("/api/v1/compare", json={"documents": [{"text": "first"}, big]})
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.get_json()["error"], "text_too_long")
 
     def test_invalid_metadata(self):
         for route in ("/api/analyze","/api/v1/analyze","/api/v1/analyze.txt","/api/v1/analyze.capsule","/api/v1/compare"):
