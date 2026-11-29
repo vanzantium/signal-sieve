@@ -243,6 +243,10 @@ _ARTICLE_GENRES = {
 # disagreements (e.g. declared PRIMARY, inferred SECONDARY) stay flagged.
 _FORM_TYPES = {"article", "news_article", "generic_article"}
 _ROLE_TYPES = {"secondary", "secondary_market_article", "news_article"}
+# Opinion/stance types (RC11, F2): "opinion" is a genre/stance signal,
+# not a source-type contradiction — an opinionated secondary is still
+# a secondary, so it is compatible with a declared secondary or form.
+_OPINION_TYPES = {"opinion", "opinion_article"}
 # Genres a first-party announcement overrides (v1.8.9, run-20 gap 5):
 # the genre detector keys on $ amounts and index names and cannot see
 # voice, so a vendor announcement lands as a market snapshot or news
@@ -349,6 +353,10 @@ class Assessment:
     custody_breakdown: Dict = field(default_factory=dict)
     evidence_shape: Dict = field(default_factory=dict)
     signal_brief: Dict = field(default_factory=dict)
+    # RC11 (B2): top-level key_signals, derived from the same minting
+    # pass as signal_brief — one source of truth, so the two signal
+    # surfaces can never disagree again.
+    key_signals: List[str] = field(default_factory=list)
     x_post_assessment: Dict = field(default_factory=dict)
     # v1.8.9 (run-20 gap 11b): footer sponsorship / funding disclosure
     # (kind/org/snippet) — a directional-bias signal, recorded not scored.
@@ -478,7 +486,12 @@ def _infer_source_type_from_signals(text: str, source_url: str = "") -> str:
         return "first_hand"
     if re.search(r"\b(?:opinion|essay)\b|\bi think\b|\bmy take\b", t):
         return "opinion"
-    if any(x in t for x in ["reported", "according to", "sources said"]):
+    # RC11 (D1): the reporting-verb cues go through the same
+    # self-quotation exemptions as the first-party voice checks —
+    # "according to" quoting the source's own CEO, or "reported" on
+    # the source's own scores, is not secondary reporting.
+    if any(_secondary_cue_present(c, text, t)
+           for c in ("reported", "according to", "sources said")):
         return "secondary"
     return "unknown"
 
@@ -505,6 +518,14 @@ def resolve_source_type(declared: str, text: str, source_url: str = "") -> Tuple
         # Declared form vs inferred role: compatible, not a mismatch.
         # Resolve to the role at match confidence so no low-confidence
         # "contradicts inferred" flag fires downstream.
+        return inferred, declared_norm, inferred, 0.90
+    # RC11 (F2): "opinion" is a genre/stance signal, not a
+    # source-type contradiction — an opinionated secondary is still
+    # a secondary. A declared secondary keeps its type at match
+    # confidence; a declared form resolves to the opinion role.
+    if declared_norm in _ROLE_TYPES and inferred in _OPINION_TYPES:
+        return declared_norm, declared_norm, inferred, 0.90
+    if declared_norm in _FORM_TYPES and inferred in _OPINION_TYPES:
         return inferred, declared_norm, inferred, 0.90
     return declared_norm, declared_norm, inferred, 0.40
 
@@ -564,9 +585,17 @@ _THIRD_PARTY_ATTRIBUTION_CUES = (
 # forms stay out too — "I believe" / "I think" are opinion cues,
 # not authorship evidence.
 _RESEARCH_CONDUCT_RE = re.compile(
-    r"\bwe\s+(?:have\s+been\s+|are\s+|have\s+|were\s+)?"
+    r"\bwe\s+(?:also\s+)?(?:have\s+been\s+|are\s+|have\s+|were\s+)?"
     r"(?:conducted|enrolled|randomi[sz]ed|measured|analy[sz]ed|tested|evaluated|recruited|treated"
-    r"|measure|track(?:ing|ed)?|monitor(?:ing|ed)?|report(?:ing|ed)?|publish(?:ing|ed)?)\b"
+    r"|measure|track(?:ing|ed)?|monitor(?:ing|ed)?|report(?:ing|ed)?|publish(?:ing|ed)?"
+    # RC11 (D1, run-28): a technical report presents its own model
+    # ("We present GigaChat 4"), adapts runners ("We adapted the
+    # public runners") and implements evaluators ("We also implemented
+    # our own evaluators") — all first-person research conduct about
+    # the authors' own work, in the same voice the essay-form
+    # extension already covers. "Use" stays out: "we use X" is also
+    # how a news outlet talks about a tool.
+    r"|present|adapt(?:ed|ing)?|implement(?:ed|ing)?)\b"
     r"|"
     r"\bour\s+(?:study|trial|research|experiment|cohort|measurements?|datasets?)\b",
     re.I,
@@ -590,6 +619,19 @@ _REPORTED_OUTLET_NAMES = frozenset({
 })
 
 
+# Adjectival "reported" (RC11, D1): "the highest reported scores"
+# is the publisher describing its own numbers. The exemption needs
+# both a determiner/adjective before and a scores noun after.
+_REPORTED_ADJECTIVE_PREV = frozenset({
+    "the", "a", "an", "our", "their", "its", "these", "those",
+    "highest", "best", "latest", "top", "overall", "all",
+})
+_REPORTED_ADJECTIVE_NOUNS = frozenset({
+    "scores", "score", "results", "figures", "numbers", "findings",
+    "performance",
+})
+
+
 def _reported_cue_present(text: str) -> bool:
     """True when 'reported' appears as a genuine secondary-reporting
     cue — the document reporting on somebody else's news.
@@ -599,8 +641,8 @@ def _reported_cue_present(text: str) -> bool:
     self-reported scores" is the publisher describing its own
     methods, not reporting on a third party, and "Other models are
     reported in mini-swe-agent" names the harness the scores were
-    reported in, not a publication. Three methodology frames are
-    exempt, and only those three:
+    reported in, not a publication. Four methodology frames are
+    exempt, and only those four:
 
     - "self-reported" — the score was reported by its own subject
       (provenance language, never the document reporting on a
@@ -608,6 +650,11 @@ def _reported_cue_present(text: str) -> bool:
     - "we report(ed)" — first-person reporting of the authors' own
       work (authorship voice, the same voice the research-conduct
       regex already treats as evidence);
+    - "reported <scores|results|...>" — adjectival "reported" on the
+      document's own scores ("the highest reported scores"): a
+      determiner/adjective before and a scores noun after, so a
+      subject reporting verb ("the company reported record sales")
+      still vetoes;
     - "reported in <lowercase tool>" — a harness/tool reference
       ("reported in mini-swe-agent"). The token after "in" must be
       lowercase and not a determiner: "reported in The Times" /
@@ -633,6 +680,19 @@ def _reported_cue_present(text: str) -> bool:
         if re.search(r"\bwe\s+(?:have\s+)?$", before):
             continue
         after = text[m.end():m.end() + 40]
+        # RC11 (D1, run-28): "reported" as an adjective on the
+        # document's own scores ("the highest reported scores",
+        # "our reported results") is the publisher describing its own
+        # numbers, not reporting on a third party. The exemption
+        # needs both halves: a determiner/adjective before ("highest",
+        # "the", "our" — never a subject noun, so "the company
+        # reported record sales" and "Acme reported earnings" still
+        # veto) and a scores noun after. Anything else vetoes.
+        _prev = re.findall(r"[a-z]+", before)
+        _nxt = re.match(r"\s+([A-Za-z]+)", after)
+        if (_prev and _prev[-1] in _REPORTED_ADJECTIVE_PREV
+                and _nxt and _nxt.group(1).lower() in _REPORTED_ADJECTIVE_NOUNS):
+            continue
         am = re.match(r"\s+in\s+([A-Za-z][\w\-]*)", after)
         if am and am.group(1)[0].islower() \
                 and am.group(1).lower() not in ("the", "a", "an") \
@@ -656,10 +716,103 @@ def _cue_in_text(cue: str, low: str) -> bool:
 def _secondary_cue_present(cue: str, text: str, low: str) -> bool:
     """True when a secondary-reporting cue fires. The "reported" cue
     goes through the methodology-frame exemptions in
-    _reported_cue_present; the other cues keep the plain
-    word-boundary check."""
+    _reported_cue_present; "according to" goes through the
+    self-quotation check below (RC11, D1); the other cues keep the
+    plain word-boundary check."""
     if cue == "reported":
         return _reported_cue_present(text)
+    if cue == "according to":
+        return _according_to_fires(text, low)
+    return _cue_in_text(cue, low)
+
+
+# Self-quotation (RC11, D1): the reporting-verb guardrail is
+# custody-blind — it fires on attribution language even when the
+# attribution is the source quoting itself (run-27: a press release
+# quoting its own CEO, "According to Li ..."; run-28: a technical
+# report's own "reported scores"). Custody gates the language layer,
+# not the other way round: a cue whose attributed party IS the source
+# itself does not fire as secondary reporting.
+def _self_quotation_targets(text: str) -> set:
+    """Names that count as "the source itself" for attribution:
+    the claimed publisher org (full slug + first token) and officers
+    the text identifies as the org's own ("William Li, Founder,
+    Chairman, and CEO of NIO" -> "william li" + "li"). An officer
+    counts only when the role phrase ties to the claimed org (or
+    "the Company"), so a secondary article's "CEO of Acme" does not
+    make Acme's CEO "self" for a document that is not Acme's."""
+    targets: set = set()
+    orgs = [o for o in (_header_claimed_org(text), _extract_claimed_org(text)) if o]
+    for org in orgs:
+        targets.add(org)
+        first = org.split()[0]
+        if len(first) >= 3 and first not in ("the", "a", "an"):
+            targets.add(first)
+    org_first = orgs[0].split()[0] if orgs else ""
+    # "Name, <role words> [of <org>]" — the role must name the org.
+    for m in re.finditer(r"([A-Z][a-z]+ [A-Z][a-z]+),\s*[^.\n]{0,120}", text):
+        span = m.group(0)
+        if not re.search(
+                r"\b(?:Founder|Chairman|CEO|Chief Executive|President|CFO|CTO|Senior Vice President|Head of)\b",
+                span):
+            continue
+        low_span = span.lower()
+        if org_first and org_first.lower() not in low_span \
+                and "the company" not in low_span and "our " not in low_span:
+            continue
+        name = m.group(1).lower()
+        targets.add(name)
+        targets.add(name.split()[-1])
+    # Role-first: "NIO CFO and Head of NIO Power Stanley Qu" — the
+    # org must appear just before the name.
+    for m in re.finditer(
+            r"\b(?:CFO|CEO|Founder|Chairman|President|CTO)\b[^.\n]{0,60}?"
+            r"\b([A-Z][a-z]+ [A-Z][a-z]+)\b", text):
+        before = text[max(0, m.start() - 10):m.start() + 60].lower()
+        if org_first and org_first.lower() in before:
+            name = m.group(1).lower()
+            targets.add(name)
+            targets.add(name.split()[-1])
+    return targets
+
+
+def _attribution_names_self(after: str, targets: set) -> bool:
+    """Does the text just after "according to" name the source
+    itself — its org, one of its officers, or a generic self-role
+    ("the company", "our CEO")?"""
+    a = after.strip(" \t\"'“”").lower()
+    if re.match(
+            r"(?:the\s+company|our\s+(?:ceo|founder|chairman|chief|president)"
+            r"|its\s+(?:ceo|founder|chairman)"
+            r"|the\s+(?:founder|chairman|chief executive|ceo|president))\b", a):
+        return True
+    for t in targets:
+        if " " in t and a.startswith(t):
+            return True
+    words = re.findall(r"[a-z][a-z0-9_.-]*", a)
+    return bool(words) and words[0] in targets
+
+
+def _according_to_fires(text: str, low: str) -> bool:
+    """True when some "according to" occurrence attributes to a party
+    other than the source itself. A document quoting only its own
+    CEO / org / report does not fire this cue at all."""
+    targets = _self_quotation_targets(text)
+    found = False
+    for m in re.finditer(r"\baccording to\b", low):
+        found = True
+        if not _attribution_names_self(low[m.end():m.end() + 60], targets):
+            return True
+    return False
+
+
+def _attribution_cue_fires(cue: str, text: str, low: str) -> bool:
+    """True when a third-party-attribution cue actually attributes to
+    someone else. "According to" is self-aware (RC11, D1, run-27):
+    a primary quoting its own CEO ("According to Li, automobiles
+    ...") does not fire; the other cues are plain substring checks."""
+    if cue == "according to":
+        return _according_to_fires(text, low)
     return _cue_in_text(cue, low)
 
 
@@ -673,12 +826,17 @@ def _first_person_research(text: str) -> Tuple[bool, str]:
     """
     low = text.lower()
     for cue in _THIRD_PARTY_ATTRIBUTION_CUES:
-        if _cue_in_text(cue, low):
+        if _attribution_cue_fires(cue, text, low):
             return False, f"third-party attribution cue present ({cue!r})"
     for cue in _SECONDARY_REPORTING_CUES:
         if _secondary_cue_present(cue, text, low):
             return False, f"secondary-reporting cue present ({cue!r})"
-    if _RESEARCH_CONDUCT_RE.search(text):
+    # RC11 (D1/E1): announcement voice inside double quotes is a
+    # quotation, not the publisher's own voice — a secondary article
+    # quoting the vendor's "Today we release ..." must not inherit
+    # the vendor's announcement voice (run-28 Chain). The vetoes
+    # above still run on the full text.
+    if _RESEARCH_CONDUCT_RE.search(_strip_quoted_spans(text)):
         return True, "first-person research-conduct voice about the authors' own work"
     return False, "no first-person research-conduct voice found"
 
@@ -693,12 +851,14 @@ def _first_party_announcement(text: str) -> Tuple[bool, str]:
     """
     low = text.lower()
     for cue in _THIRD_PARTY_ATTRIBUTION_CUES:
-        if _cue_in_text(cue, low):
+        if _attribution_cue_fires(cue, text, low):
             return False, f"third-party attribution cue present ({cue!r})"
     for cue in _SECONDARY_REPORTING_CUES:
         if _secondary_cue_present(cue, text, low):
             return False, f"secondary-reporting cue present ({cue!r})"
-    if _ANNOUNCEMENT_RE.search(text):
+    # RC11 (D1/E1): see _first_person_research — quoted announcement
+    # voice is a quotation, not the publisher's own voice.
+    if _ANNOUNCEMENT_RE.search(_strip_quoted_spans(text)):
         return True, "first-person announcement voice about the publisher's own action"
     return False, "no first-person announcement voice found"
 
@@ -724,10 +884,17 @@ def _own_domain_exemption(text: str, source_url: str = "") -> Tuple[bool, str]:
         return False, "no source URL: own-domain check cannot run"
     org = _header_claimed_org(text)
     if not org:
+        # RC11 (D1, run-27): the publisher may be declared only in
+        # the caller-supplied source_name, with no feed header in the
+        # text at all (the NIO release's first line is its title).
+        # The text-mined authorship org is the fallback — the same
+        # vetoes and the exact domain-label match below still apply.
+        org = _extract_claimed_org(text)
+    if not org:
         return False, "no feed-declared publisher in the text header"
     low = text.lower()
     for cue in _THIRD_PARTY_ATTRIBUTION_CUES:
-        if _cue_in_text(cue, low):
+        if _attribution_cue_fires(cue, text, low):
             return False, f"third-party attribution cue present ({cue!r})"
     for cue in _SECONDARY_REPORTING_CUES:
         if _secondary_cue_present(cue, text, low):
@@ -887,7 +1054,45 @@ _ORG_STOPWORDS = {
     # Pronouns (v1.8.6, P1): "We're introducing ..." must never mint
     # "we" as an org.
     "we", "us", "it", "they", "he", "she",
+    # Determiners (RC11, C2): "Previous healthcare release" must
+    # never mint "previous" as an org via the loose release-verb
+    # pattern.
+    "previous", "following",
+    # Discourse openers (RC11, C2): sentence-initial "If AI ...",
+    # "When AI ...", "Today AI ..." trip the "X AI" construction
+    # ("If" + "AI") — none of these is ever an org name.
+    "if", "when", "while", "as", "after", "before", "during", "since",
+    "because", "although", "however", "today", "now", "then", "thus",
+    "also",
 }
+
+# Pipeline feed-artifact lines (RC11, C2): the pipeline's own
+# header lines ("Published:", "Fetched ...", "Source:", "URL:",
+# "Length:", "Author:") are pipeline artifacts, never source
+# content. They must never feed org inference or the hosted-artifact
+# check — the run-30 model card's "Published: repository created
+# 2026-11-19; family announcement ..." line was read as publisher
+# org "published" by the loose release-verb pattern. The
+# publisher-declaring headers ("PRIMARY SOURCE — X", "Source: X —")
+# are NOT in this set: _header_claimed_org reads those on the raw
+# text, and they are the feed's declaration, not an artifact line.
+_FEED_ARTIFACT_LINE_RE = re.compile(
+    r"^(?:Published|Fetched|URL|Length|Author|Source)\s*:", re.I)
+
+
+def _strip_feed_artifact_lines(text: str) -> str:
+    """Drop pipeline feed-artifact lines from text used for
+    text-mined org inference."""
+    return "\n".join(
+        ln for ln in text.splitlines()
+        if not _FEED_ARTIFACT_LINE_RE.match(ln.strip()))
+
+
+def _strip_quoted_spans(text: str) -> str:
+    """Drop double-quoted spans: a quoted cited source is a phrase
+    inside the document, not the publisher's own voice (v1.8.7, B1)."""
+    return re.sub(r'"[^"\n]{0,200}"|“[^”\n]{0,200}”', " ", text)
+
 
 # Pipeline feed labels are not publisher names (v1.8.6, P1): the Nov 8
 # run mistook the feed header "PRIMARY SOURCE — Google ADK ..." for a
@@ -898,37 +1103,161 @@ _RESERVED_ORG_LABELS = {
     "primary", "secondary", "tertiary", "coverage", "companion", "source",
 }
 
+# RC11 (C1, runs 27-30): one org-name tokenizer shared by the feed
+# header and the caller-declared source_name, so a publisher name
+# parses the same way whichever declaration carries it. The old
+# token class only accepted Titlecase words, so it broke on:
+# - parenthetical names: "Today for AI (QbitAI)" (the paren wins
+#   unless it is a handle: "Liquid AI (@liquidai)" keeps "Liquid AI");
+# - multi-word orgs with a lowercase tail: "Sber GigaChat team";
+# - camelCase tokens: "inclusionAI";
+# - dotted lowercase names: "alfw.ai";
+# - connector words: "Today for AI", "Sulat AI & Tech News".
+# A token counts as an org token when it starts uppercase, carries
+# an internal capital (camelCase), or is a dotted domain-style name.
+# Lowercase connectors ("for", "of", "and", "the", "&") join two org
+# tokens without counting toward the four-word cap, and a trailing
+# lowercase org word ("team", "labs", "group", "media", "news",
+# "wire") is kept when a separator, paren, or end follows. A
+# trailing all-caps token stops the capture ("Google ADK" — ADK is
+# the product) except for the generic suffix "AI" ("Today for AI").
+_ORG_CONNECTOR_WORDS = {"for", "of", "and", "the", "&"}
+_ORG_TRAILING_WORDS = {"team", "labs", "lab", "group", "media", "news", "wire"}
+_ORG_ALLCAPS_CONTINUATIONS = {"AI"}
+_ORG_MAX_WORDS = 4
+
+
+def _org_token_clean(tok: str) -> str:
+    """The org-name part of a raw token: cut a namespace suffix
+    ("inclusionAI/LingSante-3.1-flash" -> "inclusionAI") and strip
+    trailing sentence punctuation."""
+    return tok.split("/")[0].rstrip(".,;:")
+
+
+def _is_org_token(tok: str) -> bool:
+    tok = _org_token_clean(tok)
+    if len(tok) < 2 or tok.lower() in _RESERVED_ORG_LABELS:
+        return False
+    if tok[0].isupper():
+        return True
+    if any(c.isupper() for c in tok[1:]):
+        return True
+    if "." in tok and tok.split(".")[0].isalpha():
+        return True
+    return False
+
+
+def _parse_org_prefix(segment: str) -> Tuple[str, int]:
+    """Parse a publisher org name from the start of `segment`.
+
+    Returns (lowercased org slug, end index just past the org and any
+    parenthetical that follows it), or ("", 0) when no org parses.
+    A parenthetical "(Y)" replaces the org with Y unless Y is a
+    handle ("@..."), in which case the org before the paren stands.
+    """
+    seg = segment.strip()
+    if not seg:
+        return "", 0
+    # An org name is single-line: never continue onto the next line
+    # (a header's org followed by body text on the next line is not
+    # a two-word org — "COVERAGE — TechTimes\nAnthropic ..." is
+    # "techtimes", not "techtimes anthropic").
+    seg = seg.split("\n", 1)[0].strip()
+    # Tokens are words or parenthetical groups, with their spans.
+    parts = [(m.group(0), m.start(), m.end())
+             for m in re.finditer(r"\([^)]*\)|[^\s()]+", seg)]
+    if not parts:
+        return "", 0
+    words: List[str] = []
+    end = 0
+    idx = 0
+    first = _org_token_clean(parts[0][0])
+    if parts[0][0].startswith("(") or not _is_org_token(parts[0][0]):
+        return "", 0
+    words.append(first)
+    end = parts[0][2]
+    idx = 1
+    while idx < len(parts):
+        tok, _s, e = parts[idx]
+        if tok.startswith("("):
+            break
+        clean = _org_token_clean(tok)
+        low = clean.lower()
+        if low in _ORG_CONNECTOR_WORDS:
+            # A connector joins only when an org token follows it.
+            if idx + 1 < len(parts) and _is_org_token(parts[idx + 1][0]):
+                words.append(low)
+                end = e
+                idx += 1
+                continue
+            break
+        if low in _ORG_TRAILING_WORDS and not clean[:1].isupper():
+            # A lowercase org word ("team") is kept when the org ends
+            # here (separator, paren, or end) or another org token
+            # follows; otherwise it is prose, not a name.
+            nxt = parts[idx + 1][0] if idx + 1 < len(parts) else ""
+            if (not nxt or nxt.startswith("(")
+                    or _is_org_token(nxt) or nxt in ("—", "-", "–")):
+                words.append(low)
+                end = e
+                idx += 1
+                continue
+            break
+        if clean.isupper() and len(clean) > 1:
+            if clean in _ORG_ALLCAPS_CONTINUATIONS:
+                words.append(low)
+                end = e
+                idx += 1
+                continue
+            break
+        if not _is_org_token(tok):
+            break
+        if sum(1 for w in words if w not in _ORG_CONNECTOR_WORDS) >= _ORG_MAX_WORDS:
+            break
+        words.append(clean)
+        end = e
+        idx += 1
+    # Optional parenthetical: "(Y)" replaces the org with Y unless Y
+    # is a handle ("@liquidai") — then the org before it stands.
+    if idx < len(parts) and parts[idx][0].startswith("("):
+        inner = parts[idx][0][1:-1].strip()
+        # A handle parenthetical is part of the org segment even
+        # though it does not replace the org — consume it so the
+        # separator check after the org still sees the " — ".
+        end = parts[idx][2]
+        if inner.startswith("@"):
+            pass
+        elif inner:
+            inner_words = inner.split()
+            if all(_is_org_token(w) for w in inner_words) \
+                    and len(inner_words) <= _ORG_MAX_WORDS:
+                words = [_org_token_clean(w) for w in inner_words]
+                end = parts[idx][2]
+    org = " ".join(w.rstrip(".") for w in words).lower()
+    if not org or org.split()[0] in _RESERVED_ORG_LABELS:
+        return "", 0
+    return org, end
+
+
 # The pipeline feed header names the publisher the feed says published
-# the document ("PRIMARY SOURCE — OpenAI, ..."). Up to four capitalized
-# words after the dash, slugified. This is the feed's declaration, not a
-# verification. v1.8.7, B1: multi-word names are preserved whole
-# ("Thinking Machines Lab", "AI Weekly", "The Information") instead of
-# truncating to the first token. Continuation words are Titlecase (second
-# letter lowercase), so a trailing all-caps product/model token ("Google
-# ADK" — ADK is the product, not the publisher) stops the capture at
-# "Google"; a leading all-caps word ("AI Weekly", "TSN Media") still
-# counts. SECONDARY / TERTIARY headers name the publisher the same way.
-# v1.8.8, Fix 2: the pipeline's other header form, "Source: <Org> —
-# <Title>" (the Nov 11 feeds' first line), names the publisher the
-# same way — a feed header is a feed header whichever label it wears.
-# v1.8.10 (RC10, run-25 gap 1 / run-24 gap 1): dotted publisher names
-# ("Z.ai") — the org token class now allows dots inside a token, and
-# a trailing dot is stripped when the org is read, so "Z.ai" parses
-# as the publisher instead of matching nothing. The header also
-# accepts the run-24 feed form "# Source N — PRIMARY: <Org>" (an
-# optional "# Source N — " prefix and a bare PRIMARY:/SECONDARY:/
-# TERTIARY: label with a colon separator), and the "# Source N —
-# <Org>" form with no label at all. The label/prefix stays required
-# — a bare line starting with a capitalized word is not a header.
-_HEADER_ORG_RE = re.compile(
+# the document ("PRIMARY SOURCE — OpenAI, ..."). This is the feed's
+# declaration, not a verification. v1.8.7, B1: multi-word names are
+# preserved whole ("Thinking Machines Lab", "AI Weekly", "The
+# Information") instead of truncating to the first token. v1.8.8,
+# Fix 2: the pipeline's other header form, "Source: <Org> — <Title>".
+# v1.8.10 (RC10): dotted publisher names ("Z.ai") and the run-24 feed
+# form "# Source N — PRIMARY: <Org>". RC11 (C1): the org itself is
+# parsed by _parse_org_prefix (parentheticals, multi-word names,
+# camelCase, dotted names) — the label prefix stays required, so a
+# bare line starting with a capitalized word is not a header.
+_HEADER_LABEL_RE = re.compile(
     r"^(?:"
     r"#\s*Source\s*\d+\s*[—\-]\s*(?:(?:PRIMARY(?:\s+SOURCE|\s+COMPANION)?|SECONDARY(?:\s+SOURCE)?|TERTIARY(?:\s+SOURCE)?|COVERAGE)\s*[—\-:]\s*)?"
     r"|"
     r"(?:PRIMARY(?:\s+SOURCE|\s+COMPANION)?|SECONDARY(?:\s+SOURCE)?|TERTIARY(?:\s+SOURCE)?|COVERAGE)\s*[—\-:]\s*"
     r"|"
     r"[Ss]ource:\s*"
-    r")"
-    r"([A-Z][A-Za-z0-9_.-]{1,30}(?: +[A-Z][a-z][A-Za-z0-9_.-]{0,29}){0,3})",
+    r")",
     re.M,
 )
 
@@ -949,44 +1278,34 @@ def _header_claimed_org(text: str) -> str:
     an org. The header is the feed's own declaration of who published
     the document — it says who the feed SAYS published it, never who
     actually controls the artifact."""
-    m = _HEADER_ORG_RE.search(text)
+    m = _HEADER_LABEL_RE.search(text)
     if not m:
         return ""
-    # v1.8.10 (RC10, run-25 gap 1): a dotted org token may carry a
-    # trailing dot from sentence punctuation ("OpenAI.") — strip it
-    # per token so the org slug matches the domain label.
-    org = " ".join(tok.rstrip(".") for tok in m.group(1).split()).lower()
-    if org in _RESERVED_ORG_LABELS or org.split()[0] in _RESERVED_ORG_LABELS:
-        return ""
+    org, _end = _parse_org_prefix(text[m.end():])
     return org
 
 
 def _feed_declared_org(source_name: str) -> str:
     """The publisher the CALLER declares in source_name ("<Publisher> —
     <Title>"). Returns the lowercased slug or "" when source_name names
-    no publisher. The org capture reuses the feed header's own rule
-    (up to four capitalized words, Titlecase continuations, so a
-    trailing all-caps product token stops the capture) and requires
-    the " — " / " - " separator before a title: a bare name ("Google"),
-    a placeholder ("unknown"), or a fixture label ("fixture: ...")
-    declares no publisher and falls through to the text header.
-    Reserved feed labels can never be minted as an org."""
+    no publisher. Requires the " — " / " - " separator before a title:
+    a bare name ("Google"), a placeholder ("unknown"), or a fixture
+    label ("fixture: ...") declares no publisher and falls through to
+    the text header. Reserved feed labels can never be minted as an
+    org. RC11 (C1): the org parses via _parse_org_prefix, so
+    parenthetical names ("Today for AI (QbitAI)" -> "qbitai", "Liquid
+    AI (@liquidai)" -> "liquid ai"), multi-word names ("Sber GigaChat
+    team"), camelCase ("inclusionAI") and dotted names ("alfw.ai")
+    all parse."""
     if not source_name:
         return ""
     name = source_name.strip()
     if name.lower() in ("unknown",):
         return ""
-    m = re.match(
-        r"([A-Z][A-Za-z0-9_.-]{1,30}(?: +[A-Z][a-z][A-Za-z0-9_.-]{0,29}){0,3})"
-        r"\s*[—\-]\s*\S",
-        name,
-    )
-    if not m:
+    org, end = _parse_org_prefix(name)
+    if not org:
         return ""
-    # v1.8.10 (RC10, run-25 gap 1): dotted publisher names ("Z.ai")
-    # and a trailing dot from punctuation.
-    org = " ".join(tok.rstrip(".") for tok in m.group(1).split()).lower()
-    if org in _RESERVED_ORG_LABELS or org.split()[0] in _RESERVED_ORG_LABELS:
+    if not re.match(r"\s*[—\-]\s*\S", name[end:]):
         return ""
     return org
 
@@ -1002,14 +1321,15 @@ def _mentioned_orgs(text: str) -> List[str]:
     token skip on "X's"), so the list never resurrects a misread the
     tightenings exist to kill — it just collects every construction's
     orgs instead of returning one winner."""
-    unquoted = re.sub(r'"[^"\n]{0,200}"|“[^”\n]{0,200}”', " ", text)
+    unquoted = _strip_quoted_spans(_strip_feed_artifact_lines(text))
     seen: List[str] = []
     # The loose release-verb construction (index 5) is excluded: it
     # is a last-resort CLAIM heuristic — any capitalized word before a
     # release verb — so enumerating it lists mostly non-orgs
-    # ("because", "today", "in"). Patterns 0–4 are authorship
+    # ("because", "today", "in"). Patterns 0–4 and the
+    # heading-namespace construction (index 6) are authorship
     # constructions with enough structure (Team / Labs / by / X's /
-    # Copyright) to enumerate as mentioned orgs.
+    # Copyright / "# org/..." title) to enumerate as mentioned orgs.
     for idx, pat in enumerate(_CLAIMED_ORG_RES):
         if idx == 5:
             continue
@@ -1067,13 +1387,21 @@ def _byline_name(text: str) -> Optional[str]:
 # an org. Tried in order: a "Team" construction outranks a looser
 # release-verb mention, so "Baidu ERNIE Team" claims Baidu, not
 # "Hugging" (which merely precedes "released" in the same header).
+# RC11 (C2): patterns 0-1 join words with spaces/tabs only, never a
+# newline — the run-28 primary's title line "GigaChat 4: Technical
+# Report" used to match across the line break into "Sber GigaChat
+# team" and mint "report" as the org. The heading-namespace pattern
+# (index 6) reads a model card's own title ("# inclusionAI/...") as
+# an authorship construction; it is tried before the loose
+# release-verb pattern (index 5) so a card's namespace beats a stray
+# verb mention.
 _CLAIMED_ORG_RES = [
     # "X Team" with up to two words between ("Baidu ERNIE Team").
-    re.compile(r"\b([A-Z][A-Za-z0-9_-]{1,30})(?:\s+[A-Za-z][A-Za-z0-9_-]{1,30}){0,2}\s+[Tt]eam\b"),
+    re.compile(r"\b([A-Z][A-Za-z0-9_-]{1,30})(?:[ \t]+[A-Za-z][A-Za-z0-9_-]{1,30}){0,2}[ \t]+[Tt]eam\b"),
     # "X Labs / Research / AI" — up to two preceding capitalized words
     # (v1.8.7, B1), so "Thinking Machines Labs" claims "Thinking
     # Machines", not just "Machines".
-    re.compile(r"\b((?:[A-Z][A-Za-z0-9_-]{1,30}\s+){0,2}[A-Z][A-Za-z0-9_-]{1,30})\s+(?:[Ll]abs?|[Rr]esearch|[Aa][Ii])\b"),
+    re.compile(r"\b((?:[A-Z][A-Za-z0-9_-]{1,30}[ \t]+){0,2}[A-Z][A-Za-z0-9_-]{1,30})[ \t]+(?:[Ll]abs?|[Rr]esearch|[Aa][Ii])\b"),
     # "by X".
     re.compile(r"\b[Bb]y\s+([A-Z][A-Za-z0-9_-]{1,30})\b"),
     # "X's ...".
@@ -1085,6 +1413,9 @@ _CLAIMED_ORG_RES = [
         r"\b([A-Z][A-Za-z0-9_-]{1,30})\b[^.!?\n]{0,60}?"
         r"\b(?:[Rr]eleas|[Aa]nnounc|[Ii]ntroduc|[Pp]resent|[Pp]ublish|[Ll]aunch)\w*\b"
     ),
+    # Markdown heading namespace ("# inclusionAI/LingSante-3.1-flash"):
+    # a release artifact's own title names its namespace.
+    re.compile(r"^#{1,6}[ \t]+([A-Za-z][A-Za-z0-9_.-]{1,30})/", re.M),
 ]
 
 
@@ -1115,8 +1446,16 @@ def _extract_claimed_org(text: str) -> str:
     header = _header_claimed_org(text)
     if header:
         return header
-    unquoted = re.sub(r'"[^"\n]{0,200}"|“[^”\n]{0,200}”', " ", text)
-    for idx, pat in enumerate(_CLAIMED_ORG_RES):
+    # RC11 (C2): feed-artifact lines ("Published:", "Fetched ...")
+    # are stripped before the constructions run, and quoted spans
+    # are stripped as before — a quoted cited source is a phrase
+    # inside the document, not the publisher.
+    unquoted = _strip_quoted_spans(_strip_feed_artifact_lines(text))
+    # RC11 (C2): the heading-namespace construction (index 6) is
+    # tried before the loose release-verb pattern (index 5), so a
+    # model card's own title beats a stray verb mention.
+    for idx in (0, 1, 2, 3, 4, 6, 5):
+        pat = _CLAIMED_ORG_RES[idx]
         seen: Dict[str, int] = {}
         for m in pat.finditer(unquoted):
             org = m.group(1)
@@ -1140,6 +1479,11 @@ def _extract_claimed_org(text: str) -> str:
                     tok = prev.group(1)
                     if tok[0].isupper() and any(c.isdigit() for c in tok):
                         continue
+            if idx == 5 and re.search(r"[a-z]-[a-z]", org):
+                # RC11 (C2): a hyphenated adjective ("Real-world ...
+                # present") is not an org — the loose pattern's
+                # capture must not carry a lowercase-after-hyphen.
+                continue
             seen[org.lower()] = seen.get(org.lower(), 0) + 1
         if seen:
             # Most-mentioned org from this construction wins; ties go
@@ -1166,7 +1510,7 @@ def _hosted_artifact_candidate(text: str, source_url: str = "") -> Tuple[bool, s
     claimed = _extract_claimed_org(text)
     if not claimed:
         return False, "", "no org named as releaser/author in the text"
-    low = text.lower()
+    low = _strip_feed_artifact_lines(text).lower()
     # Official-looking link INSIDE the text (document-internal: a doc
     # can link anywhere, so this supports candidacy only).
     official_link = False
@@ -1421,7 +1765,16 @@ def resolve_source_type_v2(
     # token — a blog URL neither grants nor denies the exemption. This
     # does NOT grant anchor status — custody, manipulation, and rumor
     # gates still apply downstream; it only stops the genre downgrade.
+    # RC11 (D1, run-28): first-person RESEARCH conduct is the same
+    # voice for a technical report ("We present GigaChat 4", "We
+    # adapted the runners") — a report presenting its own model is
+    # the publisher speaking about its own work, with the same
+    # vetoes, so it earns the same exemption.
     fires, reason = _first_party_announcement(text)
+    if not fires:
+        _rf, _rr = _first_person_research(text)
+        if _rf:
+            fires, reason = True, _rr
     if (
         declared_norm in _HIGH_TRUST_TYPES
         and genre in _ARTICLE_GENRES
@@ -1575,6 +1928,20 @@ def attribution_score(text: str) -> float:
     return 0.0 if attributed + bare == 0 else clamp(attributed / (attributed + bare))
 
 
+# A dated feed header satisfies the timestamp requirement for an
+# X news post (RC11, D3, run-29): the header date ("November 27,
+# 2026") is a receipt date, and the receipt ladder already treats
+# it as one. Only the header zone (first 600 chars) counts — a date
+# buried in the body is not the post's timestamp. (signal_extract.py
+# carries the same pattern for the brief's receipt ladder.)
+_HEADER_MONTH_DATE_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)"
+    r"\s+\d{1,2},\s*\d{4}\b",
+    re.I,
+)
+
+
 def assess_x_news_post(text: str, source_url: str = "") -> Dict:
     """Return a receipt-focused assessment for X/Twitter breaking-news posts."""
     urls = re.findall(r"https?://\S+", text)
@@ -1592,7 +1959,8 @@ def assess_x_news_post(text: str, source_url: str = "") -> Dict:
     receipt_hits = count_matches(X_NEWS_RECEIPTS, text) + len(primary_links)
     weak_hits = count_matches(X_NEWS_WEAK_CHAIN, text)
     bait_hits = count_matches(X_ENGAGEMENT_BAIT, text)
-    has_timestamp = bool(X_TIMESTAMP.search(text))
+    has_timestamp = bool(X_TIMESTAMP.search(text)) or bool(
+        _HEADER_MONTH_DATE_RE.search(text[:600]))
     has_non_social_link = bool(non_social_links or primary_links)
     receipt_score = clamp(
         receipt_hits * 0.22
@@ -1675,6 +2043,49 @@ _LIST_TABLE_LINE_RE = re.compile(
 )
 
 
+def _is_table_list_line(ln: str) -> bool:
+    """True when a line is a list/table row, not prose. Besides the
+    bullet/numbered/pipe shapes, a benchmark-grid row counts: a
+    label plus a run of bare numbers ("LiveCodeBench v6: 88.82,
+    85.40, ...", "SWE-bench Verified (7-hour timeout): 80.89, ...").
+    RC11 (D2, run-28): the table-heavy primary's grid rows carry no
+    pipes or bullets, so they used to count as prose and drag the
+    connective/diversity signals down for reasons that say nothing
+    about the argument. A prose sentence with a few numbers and no
+    colon ("the scores were 80, 90, and 70 in three runs") stays
+    prose; a colon-bearing line needs three numbers and either a
+    40% numeric share or a short line (<= 20 words, run-29: price
+    rows like "d1.3-ultra (Liquid AI): Decision Index v2.1 76.4,
+    $133 cost per 1M tasks, 191 ms time per task" are discursive
+    but still table rows). $-amounts and parenthesized rounded
+    values count as numbers.
+    """
+    if _LIST_TABLE_LINE_RE.search(ln) is not None:
+        return True
+    s = ln.strip()
+    if ":" not in s:
+        return False
+    label, _, rest = s.partition(":")
+    if not (2 <= len(label.strip()) <= 80) or not rest.strip():
+        return False
+    toks = re.findall(r"[^\s,;]+", rest)
+    if len(toks) < 3:
+        return False
+    # RC11 (D2, run-29): price/score rows carry $-amounts and
+    # parenthesized rounded values ("75.9 (76 rounded), $345, 154
+    # ms") — those are numeric tokens too. A short line (<= 20
+    # words) with three numbers is a table row even when its
+    # rest is discursive ("d1.3-ultra (Liquid AI): Decision Index
+    # v2.1 76.4, $133 cost per 1M tasks, 191 ms time per task").
+    # A sentence-final value carries its period ("66.3 vs 60.1.")
+    # — strip it, or the last number in every grid row is invisible.
+    nums = [t for t in toks
+            if re.fullmatch(r"\$?\d+(?:\.\d+)?(?:%|[BMKT])?",
+                            t.strip("()."))]
+    return len(nums) >= 3 and (
+        len(nums) >= len(toks) * 0.4 or len(s.split()) <= 20)
+
+
 def _table_list_split(text: str) -> Tuple[float, str]:
     """Return (table/list line share, prose-only text).
 
@@ -1686,7 +2097,7 @@ def _table_list_split(text: str) -> Tuple[float, str]:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if not lines:
         return 0.0, ""
-    is_lt = [_LIST_TABLE_LINE_RE.search(ln) is not None for ln in lines]
+    is_lt = [_is_table_list_line(ln) for ln in lines]
     share = sum(is_lt) / len(lines)
     prose = "\n".join(ln for ln, flag in zip(lines, is_lt) if not flag)
     return share, prose
@@ -2176,9 +2587,19 @@ def analyze(
             # connective-driven, not repetition-driven, and the flag
             # is a false positive — suppress it. A genuinely
             # repetitive or uniform doc still flags.
+            # RC11 (D2, run-29): the same connective gap hits a
+            # table-structured doc (share > 0.25, so coherence
+            # already scores prose-only) whose sentences are varied
+            # (var healthy) but whose vocabulary repeats the same
+            # model names and index terms by design — a structured
+            # analysis with headings, bullets and a score table is
+            # organized, not repetitive. Suppress when the doc is
+            # table-structured AND sentence variance is healthy;
+            # a uniform or genuinely repetitive doc still flags.
             _conn, _div, _var = _coherence_components(_coh_words, _coh_sentences)
             if _div < 0.35 or _var < 0.35:
-                flags.append("Low internal coherence: argument appears repetitive or logically unconnected.")
+                if not (table_list_share > 0.25 and _var >= 0.35):
+                    flags.append("Low internal coherence: argument appears repetitive or logically unconnected.")
     # Phase 1.6: house-view and forward-looking flags for investment strategy commentary
     if source_genre == "investment_strategy_commentary":
         flags.append(
@@ -2231,10 +2652,25 @@ def analyze(
     # and inferred actually DISAGREE — the old condition never
     # compared them, so "Declared source_type='secondary' contradicts
     # inferred='secondary'" fired on agreement.
-    if st_confidence < 0.50 and declared_st not in ("auto", "unknown", "") and declared_st != inferred_st and not genre_mismatch and not receipt:
+    if st_confidence < 0.50 and declared_st not in ("auto", "unknown", "") and declared_st != inferred_st and not genre_mismatch and not receipt and not (declared_st in _ROLE_TYPES and inferred_st in _OPINION_TYPES):
         flags.append(
             f"Declared source_type='{declared_st}' contradicts inferred='{inferred_st}'. "
             f"Custody is discounted for the contradiction; treat as a lead pending verification."
+        )
+    # RC11 (F1): when the caller declares a source type, a
+    # high-confidence "unknown" inference is itself a contradiction
+    # — flag it, and let the declared type stand unless there is
+    # positive evidence against it. Scoped to declared secondaries:
+    # a declared high-trust type already carries its own uncertainty
+    # machinery (hosted-candidacy cap, anchor predicate), and the
+    # pinned clean-anchor case (declared primary, inferred unknown,
+    # no flags) must stay flag-free.
+    if (declared_st in ("secondary", "secondary_market_article", "news_article", "tertiary")
+            and inferred_st == "unknown" and st_confidence >= 0.70 and not receipt):
+        flags.append(
+            f"Declared source_type='{declared_st}' stands, but the text carries no signal confirming it "
+            f"(inferred 'unknown' at confidence {st_confidence:.2f}) — a high-confidence 'unknown' "
+            f"inference against a declared type is itself a contradiction; treat custody as unconfirmed."
         )
     if genre_mismatch:
         # The flag names the deciding evidence (genre + why the
@@ -2687,6 +3123,9 @@ def analyze(
         custody_breakdown=custody_breakdown,
         evidence_shape=evidence_shape_data,
         signal_brief=signal_brief,
+        # RC11 (B2): one source of truth — the top-level list IS the
+        # brief's list, not a second minting pass.
+        key_signals=list(signal_brief.get("key_signals", [])) if signal_brief else [],
         x_post_assessment=x_post_assessment,
         sponsorship_disclosure=sponsorship,
     )
