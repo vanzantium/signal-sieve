@@ -102,7 +102,7 @@ _ATTRIB_VERB = re.compile(
 )
 
 _OPINION_HINTS = re.compile(
-    r"\b(in my (?:view|opinion)|i (?:believe|think|argue|contend)|my take|"
+    r"\b(in my (?:view|opinion)|i (?:believe|think|argue|contend)|my take|our take|"
     r"the (?:real|true|actual) (?:issue|problem|story)|"
     r"what (?:nobody|everyone)|we should|they should|"
     r"the fact is|let me be clear|make no mistake|in my judgment)\b",
@@ -144,11 +144,20 @@ _NEWSLIKE_URL_HINTS = (
 )
 
 
+# Explicit opinion/take markers (RC11, E1): "Our take" / "my take" /
+# "in my view" mark an analysis piece, and must push AWAY from
+# official_release — a secondary analysis piece with an explicit
+# "Our take" section is not the vendor's release, however often it
+# mentions the press release.
+_OPINION_STRONG_RE = re.compile(
+    r"\b(?:our take|my take|in my (?:view|opinion)|our view)\b", re.I)
+
+
 def detect_genre(text: str, url: str = "") -> str:
     """Classify article genre.
 
     Returns one of:
-      regulatory_filing | official_release |
+      regulatory_filing | official_release | release_artifact |
       investment_strategy_commentary | global_macro_market_update |
       financial_market_snapshot |
       x_news_post |
@@ -160,18 +169,33 @@ def detect_genre(text: str, url: str = "") -> str:
     if is_x_url and (_X_NEWS_CUES.search(text) or "/status/" in lower_url):
         return "x_news_post"
 
+    # RC11 (E1): model-card / release-artifact genre — a Hugging
+    # Face model card, an arXiv abstract, or a technical report is a
+    # release artifact, not a generic article (run-30: the HF card
+    # read as generic_article; same class as Nov 17's arXiv
+    # abstract). The URL is the doc's own location, not a link in
+    # the text, so a hosted card/abstract is identified by it; the
+    # text shape covers a tech report fed without its URL (title
+    # zone names it a technical report and it carries an abstract).
+    if "huggingface.co" in lower_url or "arxiv.org" in lower_url:
+        return "release_artifact"
+    if ("technical report" in text[:300].lower()
+            and "abstract" in text[:1500].lower()):
+        return "release_artifact"
+
     if _REGULATORY_URL.search(lower_url):
         return "regulatory_filing"
 
+    has_strong_opinion = bool(_OPINION_STRONG_RE.search(text))
     if any(h in lower_url for h in (
         "investor.", "/investors/", "/ir/",
         "newswire", "press-release", "press_release", "news-release",
-    )):
+    )) and not has_strong_opinion:
         return "official_release"
 
     # Require at least 2 distinct press-release signals to avoid false positives
     # when text merely *mentions* a press release in passing.
-    if len(_PRESS_RELEASE.findall(text)) >= 2:
+    if len(_PRESS_RELEASE.findall(text)) >= 2 and not has_strong_opinion:
         return "official_release"
 
     fin_terms = _FIN_TERMS.findall(text)
@@ -202,8 +226,15 @@ def detect_genre(text: str, url: str = "") -> str:
     # benchmark-index mentions) is not a market snapshot, whatever its
     # $ amounts and ticker-shaped benchmark names say. A genuine
     # snapshot names tickers, shares, breadth, sectors, OTC, investors.
-    non_index_terms = {t.lower() for t in fin_terms if t.lower() not in ("index", "indices")}
-    if fin_term_hits >= 4 and fin_num_hits >= 3 and non_index_terms:
+    # RC11 (E1, runs 28-29): "options" is the same kind of false
+    # friend — a model-release article's "deployment options" /
+    # "model options" is not market content — and one distinct
+    # market word is not breadth. A snapshot needs at least two
+    # distinct market terms beyond "index"/"options" (prices,
+    # tickers, market moves), not just repetition.
+    snapshot_terms = {t.lower() for t in fin_terms
+                      if t.lower() not in ("index", "indices", "options")}
+    if fin_term_hits >= 4 and fin_num_hits >= 3 and len(snapshot_terms) >= 2:
         return "financial_market_snapshot"
 
     if any(h in lower_url for h in _NEWSLIKE_URL_HINTS):
@@ -292,13 +323,28 @@ def _find_market_venues(text: str) -> List[str]:
 # Bullet compression
 # ---------------------------------------------------------------------------
 
+def _normalize_table_row(sent: str) -> str:
+    """Render a markdown table row as a structured claim instead of
+    raw pipe text (RC11, B2): "| Activated parameters per token |
+    25B |" becomes "Activated parameters per token: 25B". A row is
+    only normalized when it starts and ends with a pipe and carries
+    at least two cells; a stray pipe mid-sentence is untouched."""
+    s = sent.strip()
+    if s.startswith("|") and s.endswith("|") and s.count("|") >= 3:
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = [c for c in cells if c]
+        if len(cells) >= 2:
+            return f"{cells[0]}: {', '.join(cells[1:])}"
+    return s
+
+
 def _compress(text: str, max_chars: int = 200) -> str:
     """Truncate bullet text to max_chars at a word boundary.
 
     Strips dangling open punctuation (unclosed parentheses, brackets, etc.)
     so cut-off items don't look like 'Company (TICK…'.
     """
-    text = text.strip()
+    text = _normalize_table_row(text.strip())
     if len(text) <= max_chars:
         return text
     truncated = text[:max_chars]
@@ -739,6 +785,66 @@ def _split_sentences(text: str) -> List[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
 
 
+def _is_table_grid_row(sent: str) -> bool:
+    """True when a sentence is a table row carrying a measurement —
+    a markdown pipe row with a value cell, or a "Label: v1, v2, ..."
+    grid row of bare numbers (RC11, B1: headline numbers live in
+    tables, and a bare "88.82" with no unit is still a benchmark
+    score when its row says so). A header row never qualifies: it
+    has no value cell ("| Benchmark | GigaChat 4 |" — "GigaChat 4"
+    is a name, not a value), and a prose sentence with a few
+    numbers stays prose (numeric share must clear half with at
+    least two numbers)."""
+    s = sent.strip()
+    if s.startswith("|") and s.endswith("|"):
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = [c for c in cells if c]
+        if len(cells) < 2:
+            return False
+        return any(re.fullmatch(
+            r"\$?\d+(?:\.\d+)?\s*(?:%|bps|million|billion|thousand|[BMKT])?",
+            c.strip("().")) for c in cells)
+    if ":" in s:
+        label, _, rest = s.partition(":")
+        if 2 <= len(label.strip()) <= 80 and rest.strip():
+            toks = re.findall(r"[^\s,;]+", rest)
+            # RC11 (B1, run-29): a sentence-final value carries its
+            # period ("66.3 vs 60.1.") — strip it before matching,
+            # or the last number in every grid row is invisible.
+            nums = [t for t in toks
+                    if re.fullmatch(r"\d+(?:\.\d+)?(?:%|[BMKT])?",
+                                    t.strip("()."))]
+            return len(nums) >= 2 and len(nums) >= len(toks) / 2
+    return False
+
+
+# A number quoted from the source, with a metric cue nearby (RC11,
+# B1): a quoted span is where headline numbers hide in announcement
+# posts ("... decision index 2.1. (76.4)"), and a bare decimal in
+# quotes is a score when the sentence names the metric.
+_QUOTED_NUMBER_RE = re.compile(
+    r'"[^"\n]{0,200}\d+(?:\.\d+)?[^"\n]{0,200}"'
+    r"|“[^”\n]{0,200}\d+(?:\.\d+)?[^”\n]{0,200}”")
+# RC11 (B1): the cue is what makes a bare decimal specific — verb
+# forms ("scored", "leads", "posts"), superlatives ("highest",
+# "weakest", "best"), and plurals ("benchmarks", "scores") all
+# name the metric just as well as the singular nouns do.
+_METRIC_CUE_RE = re.compile(
+    r"\b(?:index|indices|scores?|scored|benchmarks?|rank(?:s|ed|ing)?"
+    r"|decision|leads?|leading|posts?|posted|ties?|tied|tops?"
+    r"|highest|lowest|best|worst|strongest|weakest|claims?|claimed"
+    r"|first|second|third|#\d)\b",
+    re.I)
+# A bare decimal standing on its own (RC11, B1): not a version
+# number ("v2.1" is excluded by the lookbehind — "v" is a word
+# character) and not part of a longer dotted token ("76.4.5" is a
+# version, not a score). A sentence-final period does NOT end the
+# number: "Both models scored 76.4." must match, so the lookahead
+# bars a following word character or a period-plus-digit, not a
+# bare period.
+_BARE_DECIMAL_RE = re.compile(r"(?<![\w.])\d+\.\d+(?![\w])(?!\.\d)")
+
+
 def _is_key_signal_generic(sent: str) -> bool:
     """Sentence has specific numeric data and some attribution/specificity.
 
@@ -748,7 +854,10 @@ def _is_key_signal_generic(sent: str) -> bool:
     at all because bare magnitudes were invisible to this pattern).
     Bare decimals without any unit ("93.3") still do not qualify on
     their own: a bare number with no magnitude is not specific enough
-    to be a signal.
+    to be a signal — unless the sentence names the metric (RC11,
+    B1): "Both models scored 76.4", "79.55 on BFCL v4 leads its
+    row", "65.72, the highest figure in that row" are scores, not
+    stray numbers, because a metric cue anchors them.
     """
     has_number = bool(re.search(
         r"\$\d+|\b\d+(?:\.\d+)?(?:\s*(?:%|million|billion|thousand|bps|M\b|B\b|K\b|T\b))",
@@ -758,7 +867,20 @@ def _is_key_signal_generic(sent: str) -> bool:
         r"\b(?:said|reported|found|shows?|data|according to|per|filed|published|recorded)\b",
         sent, re.I,
     ))
-    return has_number and (has_attr or len(sent.split()) >= 12)
+    if has_number and (has_attr or len(sent.split()) >= 12):
+        return True
+    # RC11 (B1): table rows and quoted spans mint as signals even
+    # with bare decimals — the row or the quote supplies the context
+    # the bare number lacks on its own.
+    if _is_table_grid_row(sent):
+        return True
+    if _QUOTED_NUMBER_RE.search(sent) and _METRIC_CUE_RE.search(sent):
+        return True
+    # RC11 (B1): an unquoted bare decimal with a metric cue mints
+    # too — the cue, not the quote, is what makes it specific.
+    if _BARE_DECIMAL_RE.search(sent) and _METRIC_CUE_RE.search(sent):
+        return True
+    return False
 
 
 def _extract_financial(text: str, source_type: str, source_url: str) -> Dict:
@@ -798,7 +920,8 @@ def _extract_financial(text: str, source_type: str, source_url: str) -> Dict:
             or _BREADTH_PAT.search(sent)
             or _SESSION_PAT.search(sent)
             or _DATA_SOURCES.search(sent)
-        ):
+            or _is_table_grid_row(sent)
+        ) and not _is_headline_line(sent, text):
             key_signals.append(_compress(sent))
         elif _INTERP_CUES.search(sent):
             interpretation.append(_compress(sent))
@@ -886,10 +1009,13 @@ def _extract_financial(text: str, source_type: str, source_url: str) -> Dict:
 # receipt, or interpretation. The compare's own feed-header guard
 # (v1.8.8 r2) covers the same label forms; this one also covers the
 # "# Source N — ..." feed form and markdown headings.
+# RC11 (B3, run-28): a table's column row ("Columns: GigaChat 4
+# 708B, ...") is a header line, never a key signal either.
 _METADATA_LINE_RE = re.compile(
     r"^(?:Source|Published|Fetched|URL|Author|Length|Coverage)\s*:"
     r"|^(?:#\s*Source\s*\d+\s*[\u2014\-])"
     r"|^(?:PRIMARY|SECONDARY|TERTIARY|COVERAGE)\s*[\u2014\-:]"
+    r"|^(?:Columns?)\s*:"
     r"|^#{1,6}\s+",
     re.I,
 )
@@ -897,6 +1023,27 @@ _METADATA_LINE_RE = re.compile(
 
 def _is_metadata_line(sent: str) -> bool:
     return bool(_METADATA_LINE_RE.match(sent.strip()))
+
+
+def _is_headline_line(sent: str, text: str) -> bool:
+    """True when a sentence IS the document's headline: the first
+    non-empty line, carrying no terminal sentence punctuation and
+    short enough to be a title (RC11, B3, runs 27-28: the CnEVPost,
+    TechTimes, and Crypto Briefing headlines minted as key signals
+    because they carry a number — "$1.2 trillion", "35%", "31B" —
+    and the generic signal test cannot tell a title from a claim).
+    A first line that ends with a period is a sentence, not a title,
+    and a headline elsewhere in the doc is not the doc's headline.
+    Headlines are never KEY SIGNALS; they may still surface as a
+    caveat or interpretation, so callers gate only the key-signal
+    branch on this."""
+    s = sent.strip()
+    if not s or s[-1] in ".?!":
+        return False
+    if len(s.split()) > 25:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return bool(lines) and s == lines[0]
 
 
 # v1.8.10b (RC10b, run-26 gap 7): explicit AI-generation
@@ -991,7 +1138,13 @@ def _extract_generic(text: str, genre: str, source_type: str, source_url: str,
     missing_receipts: List[str] = []
 
     for sent in sentences:
-        if not sent or len(sent.split()) < 5:
+        # RC11 (B1): a four-word scored sentence ("Both models
+        # scored 76.4.") is a signal, not a fragment — the bare
+        # decimal plus a metric cue is enough specificity to pass
+        # the length filter. Anything shorter still drops.
+        if not sent or (len(sent.split()) < 5
+                        and not (_BARE_DECIMAL_RE.search(sent)
+                                 and _METRIC_CUE_RE.search(sent))):
             continue
         if _is_metadata_line(sent):
             continue
@@ -999,7 +1152,7 @@ def _extract_generic(text: str, genre: str, source_type: str, source_url: str,
             source_caveats.append(_compress(sent))
         elif _MISSING_CUES.search(sent):
             missing_receipts.append(_compress(sent))
-        elif _is_key_signal_generic(sent):
+        elif _is_key_signal_generic(sent) and not _is_headline_line(sent, text):
             key_signals.append(_compress(sent))
         elif _INTERP_CUES.search(sent):
             interpretation.append(_compress(sent))
@@ -1036,7 +1189,12 @@ def _extract_generic(text: str, genre: str, source_type: str, source_url: str,
         "named_data_providers":       data_providers,
         "markets_venues_mentioned":   market_venues,
         "primary_data_verified":      primary_linked,
-        "key_signals":                key_signals[:8],
+        # RC11 (B1): table-heavy docs mint more than 8 signals —
+        # the run-28 primary's FCL/HLE rows (9th and 10th) were
+        # being cut from the brief by the old cap. Twelve keeps a
+        # table's later rows visible without turning the brief
+        # into the document.
+        "key_signals":                key_signals[:12],
         "source_caveats":             source_caveats[:5],
         "interpretation_or_framing":  interpretation[:6],
         "missing_receipts":           missing_receipts[:4],
@@ -1045,8 +1203,38 @@ def _extract_generic(text: str, genre: str, source_type: str, source_url: str,
     }
 
 
+# A dated feed header satisfies the timestamp requirement (RC11,
+# D3, run-29): "November 27, 2026" in the header zone is a receipt
+# date. Same pattern as signal_sieve._HEADER_MONTH_DATE_RE;
+# duplicated here because signal_extract cannot import signal_sieve
+# (circular import).
+_HEADER_MONTH_DATE_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)"
+    r"\s+\d{1,2},\s*\d{4}\b",
+    re.I,
+)
+
+
+def _has_receipt_timestamp(text: str) -> bool:
+    """True when the text carries a timestamp: an ISO date, a clock
+    time, a time-zone token, or a month-name date in the feed-header
+    zone (first 600 chars)."""
+    if re.search(
+            r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b"
+            r"|\b(?:AM|PM|UTC|EST|PST|EDT|PDT)\b", text, re.I):
+        return True
+    return bool(_HEADER_MONTH_DATE_RE.search(text[:600]))
+
+
 def _extract_x_news_post(text: str, source_type: str, source_url: str) -> Dict:
     """Extract a cautious receipt ladder for X/Twitter breaking-news posts."""
+    # RC11 (B1): a bare-decimal parenthetical is the tail of the
+    # previous sentence ("... decision index 2.1. (76.4)") — merge it
+    # back before splitting, or the headline number is a one-word
+    # fragment no rule can mint. Only decimals merge: "(2024)" is a
+    # year, not a score tail.
+    text = re.sub(r"\.\s+(\(\d+\.\d+\))", r" \1.", text)
     sentences = _split_sentences(text)
     urls = re.findall(r"https?://\S+", text)
     non_social_urls = [
@@ -1075,20 +1263,33 @@ def _extract_x_news_post(text: str, source_type: str, source_url: str) -> Dict:
     for sent in sentences:
         if not sent or len(sent.split()) < 4:
             continue
+        if _is_metadata_line(sent):
+            continue
         if re.search(r"\b(unconfirmed|rumou?r|alleged|reportedly|sources?|if true|developing)\b", sent, re.I):
             source_caveats.append(_compress(sent))
-        elif re.search(r"\b(link|statement|video|photo|filing|document|transcript|official|Reuters|AP)\b", sent, re.I):
+        elif re.search(r"\b(link|statement|video|photo|filing|document|transcript|official|Reuters|AP)\b", sent, re.I) \
+                and not _is_headline_line(sent, text):
             key_signals.append(_compress(sent))
         elif _INTERP_CUES.search(sent):
             interpretation.append(_compress(sent))
-        elif re.search(r"\b(breaking|just in|update|confirmed|reports?)\b", sent, re.I):
+        elif re.search(r"\b(breaking|just in|update|confirmed|reports?)\b", sent, re.I) \
+                and not _is_headline_line(sent, text):
+            key_signals.append(_compress(sent))
+        # RC11 (B1): a numbered claim with a metric cue is a signal
+        # even without a receipt word — an announcement post's whole
+        # content is its headline numbers ("#1 on ... decision index
+        # 2.1 (76.4)", "100+ benchmarks"). Without this the run-29
+        # primary minted ZERO key signals. The cue list is shared
+        # with the generic rule so plurals and verb forms count.
+        elif re.search(r"\d", sent) and _METRIC_CUE_RE.search(sent) \
+                and not _is_headline_line(sent, text):
             key_signals.append(_compress(sent))
 
     if not official_links:
         missing_receipts.append("Official statement, primary document, raw video, or named wire/source link.")
     if not named_sources:
         missing_receipts.append("Named source for the claim, not just an account or repost chain.")
-    if not re.search(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\b(?:AM|PM|UTC|EST|PST|EDT|PDT)\b", text, re.I):
+    if not _has_receipt_timestamp(text):
         missing_receipts.append("Timestamp/time zone for when the event was observed or confirmed.")
     if re.search(r"\b(screenshot|screen.?grab|image says|viral clip)\b", text, re.I):
         missing_receipts.append("Original media URL or archive, not a screenshot-only claim.")
@@ -1177,13 +1378,14 @@ def _extract_macro_update(text: str, source_type: str, source_url: str) -> Dict:
         elif (
             _is_key_signal_generic(sent)
             and (_MACRO_INDICATORS.search(sent) or _MACRO_REGIONS.search(sent))
+            and not _is_headline_line(sent, text)
         ):
             key_signals.append(_compress(sent))
         elif _ATTRIB_VERB.search(sent) and (
             re.search(r'["“]', sent) or re.search(r"\b[A-Z][a-z]+\s+[A-Z][a-z]+\b", sent)
         ):
             attributed_claims.append(_compress(sent))
-        elif _is_key_signal_generic(sent):
+        elif _is_key_signal_generic(sent) and not _is_headline_line(sent, text):
             key_signals.append(_compress(sent))
 
     # Auto-generate missing receipts by data domain
@@ -1274,7 +1476,7 @@ def _extract_strategy_commentary(text: str, source_type: str, source_url: str) -
             investment_views.append(_compress(sent))
         elif _FORWARD_LOOKING.search(sent):
             forward_looking.append(_compress(sent))
-        elif _is_key_signal_generic(sent):
+        elif _is_key_signal_generic(sent) and not _is_headline_line(sent, text):
             investment_views.append(_compress(sent))
 
     # Auto-generate missing receipts for underlying datasets cited
