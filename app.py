@@ -17,6 +17,8 @@ from signal_sieve import analyze
 # signal_compare is optional — Phase 2 cross-document comparison
 try:
     from signal_compare import compare_documents as _compare_documents
+    from signal_compare import extract_generic_quantitative_claims as _extract_generic_claims
+    from signal_compare import extract_numeric_claims as _extract_numeric_claims
     _COMPARE_AVAILABLE = True
 except ImportError:
     _COMPARE_AVAILABLE = False
@@ -44,6 +46,74 @@ def _get_max_chars() -> int:
     if required and request.headers.get("X-API-Key", "") == required:
         return MAX_TEXT_CHARS_KEYED
     return MAX_TEXT_CHARS
+
+
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _chunk_text(text: str, max_chars: int) -> list[str]:
+    """Split an over-long document into chunks of at most max_chars,
+    on paragraph then sentence boundaries (RC11, run-27 gap A5: the
+    compare cap and the analyze cap now match by construction — an
+    over-long document is compared in chunks instead of rejected).
+    A single sentence longer than max_chars is hard-split; nothing
+    is dropped, so the chunks cover the whole document."""
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+
+    def _flush() -> None:
+        nonlocal current
+        if current.strip():
+            chunks.append(current)
+        current = ""
+
+    def _add_piece(piece: str) -> None:
+        nonlocal current
+        if not piece.strip():
+            return
+        if len(current) + len(piece) + 1 <= max_chars:
+            current = (current + "\n" + piece) if current else piece
+            return
+        _flush()
+        if len(piece) <= max_chars:
+            current = piece
+            return
+        for sent in _SENT_SPLIT_RE.split(piece):
+            if len(sent) <= max_chars:
+                _add_piece(sent)
+            else:
+                _flush()
+                for i in range(0, len(sent), max_chars):
+                    chunks.append(sent[i:i + max_chars])
+
+    for para in text.split("\n"):
+        _add_piece(para)
+    _flush()
+    return chunks or [text[:max_chars]]
+
+
+def _extract_chunked_claims(text: str, source_name: str, max_chars: int) -> list[dict]:
+    """Claims for an over-long document, extracted per chunk and
+    merged (RC11, run-27 gap A5). A claim restated in two chunks
+    dedups on its full identity (key + value + variant + subject +
+    era + effort + endpoint + qualifier + mode) — the same dedup
+    the mapped extractor applies within one text."""
+    claims: list[dict] = []
+    seen: set[tuple] = set()
+    for chunk in _chunk_text(text, max_chars):
+        base = _extract_numeric_claims(chunk)
+        base += _extract_generic_claims(chunk, source_name, base)
+        for c in base:
+            key = (c["entity_key"], c["numeric_value"], c.get("variant", ""),
+                   c.get("subject", ""), c.get("era", ""), c.get("effort", ""),
+                   c.get("endpoint", ""), c.get("qualifier", ""), c.get("mode", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            claims.append(c)
+    return claims
 
 _ACTION_ENUM = [
     "use_as_anchor", "verify_primary", "treat_as_lead", "treat_as_background",
@@ -1624,6 +1694,7 @@ def api_v1_compare():
 
     max_chars = _get_max_chars()
 
+    chunked_documents: list[dict] = []
     prepared: list[dict] = []
     for i, doc in enumerate(docs):
         if not _source_fields_valid(doc):
@@ -1632,14 +1703,34 @@ def api_v1_compare():
         if not isinstance(text, str) or not text.strip():
             return _api_error(400, "bad_request",
                               f"Document {i} missing required field: text", request_id)
-        if len(text) > max_chars:
-            return _api_error(413, "text_too_long", f"Document {i} exceeds the text limit.", request_id, max_chars=max_chars)
-        prepared.append({
+        if len(text) > MAX_TEXT_CHARS_KEYED:
+            # RC11 (run-27 gap A5): the absolute ceiling stays
+            # MAX_TEXT_CHARS_KEYED — above it the request still 413s
+            # with the same error shape; at or below it an over-long
+            # document is compared in chunks instead of rejected.
+            return _api_error(413, "text_too_long", f"Document {i} exceeds the text limit.", request_id, max_chars=MAX_TEXT_CHARS_KEYED)
+        entry = {
             "text":        text,
             "source_name": (doc.get("source_name") or f"doc_{i + 1}")[:MAX_SOURCE_NAME_CHARS],
             "source_type": doc.get("source_type", "auto"),
             "source_url":  (doc.get("source_url") or "")[:MAX_SOURCE_URL_CHARS],
-        })
+        }
+        if len(text) > max_chars:
+            # Chunk-and-compare: extract per chunk, merge, and pass
+            # the claims through (compare_documents uses them as-is).
+            # The full text stays in the prepared doc so coverage
+            # stays honest; the chunking is reported, not swallowed.
+            chunks = _chunk_text(text, max_chars)
+            claims = _extract_chunked_claims(text, entry["source_name"], max_chars)
+            entry["claims"] = claims
+            chunked_documents.append({
+                "source":        entry["source_name"],
+                "original_chars": len(text),
+                "chunks":        len(chunks),
+                "chars_compared": len(text),
+                "claims_minted": len(claims),
+            })
+        prepared.append(entry)
 
     try:
         cmp_result = _compare_documents(prepared)
@@ -1656,6 +1747,11 @@ def api_v1_compare():
         **cmp_result,
         "capsule":     capsule,
     }
+    if chunked_documents:
+        # RC11 (run-27 gap A5): which documents were compared in
+        # chunks, and how much of each was compared — present only
+        # when chunking happened, so the shape is unchanged otherwise.
+        response["chunked_documents"] = chunked_documents
     resp = jsonify(response)
     resp.headers["X-Request-Id"] = request_id
     return resp
