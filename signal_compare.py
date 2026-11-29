@@ -77,6 +77,10 @@ _ENTITY_KEY_MAP: List[Tuple[re.Pattern, str, str]] = [
     (re.compile(r"\bMMLU\b",                                 re.I), "mmlu",        "MMLU"),
     (re.compile(r"\bMMMU\b",                                 re.I), "mmmu",        "MMMU"),
     (re.compile(r"\bAIME(?:\d{2})?\b",                      re.I), "aime",        "AIME"),
+    # RC11 (run-28 gap 2): BFCL/FCL v4 — the GigaChat 4 function-calling
+    # score (79.55 vs 73.28) never met across docs because the name was
+    # unmapped; the secondary side fell through to deepseek/swe-bench.
+    (re.compile(r"\b(?:BFCL|FCL)(?:\s+v\d+)?\b",             re.I), "bfcl",        "BFCL"),
     # v1.8.10 (RC10, run-25 gap 4): AA-LCR and KingBench join the map
     # the same way HLE did \u2014 names that appear in the corpus with
     # scores attached. AIME takes the optional two-digit edition
@@ -133,7 +137,7 @@ _INLINE_ENTITY_RE = re.compile(
     r"\d{1,2}[-\s]?y(?:ear|r)(?:\s+Treasury)?|"
     r"WTI(?:\s+crude)?|Brent(?:\s+crude)?|Gold|VIX|DXY|"
     r"CPI|PPI|PCE|PMI|GDPx|GDP|"
-    r"GPQA(?:\s+Diamond)?|SWE[-\s]?bench(?:\s+Verified)?|HumanEval(?:\+)?|"
+    r"GPQA(?:\s+Diamond)?|BFCL|FCL|SWE[-\s]?bench(?:\s+Verified)?|HumanEval(?:\+)?|"
     r"MMLU[-\s]?Pro|MMLU|MMMU|AIME(?:\d{2})?|GSM8K|MATH(?:[-\s]?500)?|ARC[-\s]?AGI|Humanity'?s\s+Last\s+Exam|HLE|AA-LCR|KingBench(?:\s+\d+)?|"
     r"(?:initial\s+)?jobless\s+claims?|retail\s+sales?)(?!\w)"
     r"[^.!?\n]{0,70}?"
@@ -147,7 +151,7 @@ _INLINE_ENTITY_RE = re.compile(
 # benchmark name, so the forward inline pattern cannot see it. Restricted
 # to benchmark names + a % value so prose percentages never match.
 _BENCHMARK_NAMES_RE = (
-    r"GPQA(?:\s+Diamond)?|SWE[-\s]?bench(?:\s+Verified)?|HumanEval(?:\+)?|"
+    r"GPQA(?:\s+Diamond)?|BFCL|FCL|SWE[-\s]?bench(?:\s+Verified)?|HumanEval(?:\+)?|"
     r"MMLU[-\s]?Pro|MMLU|MMMU|AIME(?:\d{2})?|GSM8K|MATH(?:[-\s]?500)?|ARC[-\s]?AGI|Humanity'?s\s+Last\s+Exam|HLE|AA-LCR|KingBench(?:\s+\d+)?|"
     r"GDPx"
 )
@@ -233,6 +237,23 @@ _GENERIC_BENCHMARK_PHRASES = (
     # benchmark (the org), and the next sentence's scores inherit the
     # Intelligence Index — a false conflict (Fable 58 vs 65).
     "Coding Agent Index",
+    # RC11 (run-28/29/30 gaps): BFCL/FCL (the function-calling
+    # benchmark), Decision Index (Liquid's index — the org name
+    # "Artificial Analysis" is not the index), IFBench, tau2-Bench
+    # and tau3-Bench (lowercase-led, invisible to CamelCase),
+    # POLLUX, HLE-with-tools (hyphenated benchmark name), AA-LCR
+    # (a mapped benchmark the generic resolver is blind to — its
+    # all-caps hyphenated name matches neither CamelCase nor the
+    # phrase list, so "70.33 on AA-LCR" benched to GraphWalks).
+    "BFCL",
+    "FCL",
+    "Decision Index",
+    "IFBench",
+    "tau2-Bench",
+    "tau3-Bench",
+    "POLLUX",
+    "HLE-with-tools",
+    "AA-LCR",
 )
 _GENERIC_BENCHMARK_PHRASE_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(p) for p in _GENERIC_BENCHMARK_PHRASES) + r")\b",
@@ -244,14 +265,19 @@ def _generic_benchmark_phrase(text: str) -> str:
     """The benchmark phrase in text, if any, from the phrase list
     (_generic_benchmark misses these: CVE Rediscovery, hyphenated
     and title-case names). Returns the canonical phrase as listed,
-    or "" when none matches."""
+    or "" when none matches.
+    RC11 (run-28 gap 2): "FCL" is the same benchmark as "BFCL"
+    (the Berkeley Function Calling Leaderboard's short name), so it
+    canonicalizes to "BFCL" — otherwise the primary's FCL scores
+    and the secondaries' BFCL scores key under different slugs and
+    never meet."""
     m = _GENERIC_BENCHMARK_PHRASE_RE.search(text)
     if not m:
         return ""
     hit = m.group(0)
     for p in _GENERIC_BENCHMARK_PHRASES:
         if p.lower() == hit.lower():
-            return p
+            return "BFCL" if p == "FCL" else p
     return hit
 
 
@@ -263,7 +289,11 @@ def _span_bench_slugs(span: str) -> set:
     slugs = set()
     for p in _GENERIC_BENCHMARK_PHRASES:
         if re.search(r"\b" + re.escape(p) + r"\b", span, re.I):
-            slugs.add(re.sub(r"[^a-z0-9]+", "-", p.lower()).strip("-"))
+            # RC11: "FCL" canonicalizes to the "bfcl" slug (see
+            # _generic_benchmark_phrase) so the guard agrees with
+            # the key.
+            slugs.add("bfcl" if p == "FCL" else
+                      re.sub(r"[^a-z0-9]+", "-", p.lower()).strip("-"))
     for m in _GENERIC_CAMEL_RE.finditer(span):
         if m.group(0).lower() not in _GENERIC_BENCH_ORG_STOPLIST:
             slugs.add(re.sub(r"[^a-z0-9]+", "-", m.group(0).lower()).strip("-"))
@@ -557,7 +587,12 @@ _PER_TASK_RE = re.compile(r"\bper[-\s]?task\b|\b/task\b", re.I)
 _BATCH_WORD_RE = re.compile(r"\bbatch\b", re.I)
 _FAST_WORD_RE = re.compile(r"\bfast\b", re.I)
 _CACHE_WORD_RE = re.compile(r"\bcache\b", re.I)
-_PER_TASK_RE = re.compile(r"\bper[-\s]?(?:index\s+)?task\b|\b/task\b", re.I)
+# RC11 (run-29 gap A4): a per-task price may be quoted per million
+# tasks ("$133 per million tasks", "$133 cost per 1M tasks") or in
+# the plural ("per tasks") — the old pattern only matched "per
+# task" / "per index task" / "/task", so those prices minted as bare
+# pricing and abstained (10 unmatched_claims in run 29).
+_PER_TASK_RE = re.compile(r"\bper[-\s]?(?:(?:million|1M)\s+)?(?:index\s+)?tasks?\b|\b/tasks?\b", re.I)
 # A "$A (and|/) $B ... input and output" construction assigns tiers
 # POSITIONALLY: the first amount is the first tier word's price, the
 # second amount the second's ("$8 and $40 per million input and
@@ -961,6 +996,25 @@ def _pricing_subject(sentence: str, amount_start: int) -> str:
         best = m.group(1)
     if best:
         return _model_slug(best)
+    # RC11 (run-29 gap A4): a price-table row names its model at the
+    # row's start, in an earlier comma-segment ("Liquid AI d1.3-ultra,
+    # 76.4, US$133 per million tasks") — the clause span above stops
+    # at the comma, so the row's model is missed and every row's price
+    # pools under subject "" (d1.2-ultra's $133 then merges with
+    # d1.3-ultra's). Fall back to the last model token in the sentence
+    # before the amount, but only in the span after the previous $
+    # (or the sentence start when there is none) — a model that
+    # belongs to an earlier price in the same sentence never becomes
+    # this price's subject.
+    own_dollar = sentence.rfind("$", 0, amount_start)
+    if own_dollar == -1:
+        return ""
+    prev_dollar = sentence.rfind("$", 0, own_dollar)
+    window = sentence[prev_dollar + 1:own_dollar] if prev_dollar != -1 else sentence[:own_dollar]
+    for m in _MODEL_TOKEN_RE.finditer(window):
+        best = m.group(1)
+    if best:
+        return _model_slug(best)
     return ""
 
 
@@ -1141,7 +1195,7 @@ def _pricing_standard_subject(sentence: str, amount_start: int,
 # $15", "Input: $0.30" — is that amount's own label. Only whitespace
 # or a colon may sit between the word and the $, so "output and $0.03"
 # (the previous price's tier) never matches.
-_BACKWARD_TIER_RE = re.compile(r"\b(input|output|cached|cache|batch|per[-\s]?task|fast)\b\s*:?\s*$", re.I)
+_BACKWARD_TIER_RE = re.compile(r"\b(input|output|cached|cache|batch|per[-\s]?(?:(?:million|1M)\s+)?(?:index\s+)?tasks?|fast)\b\s*:?\s*$", re.I)
 _DOLLAR_RE = re.compile(r"\$\s?(\d[\d,\.]*)")
 
 # ── Date claims (Sieve gap 2026-11-02: rollout stories live on dates) ──────
@@ -1235,6 +1289,10 @@ def _date_role(text: str, start: int, end: int) -> str:
 _VARIANT_TOKENS = (
     "pro", "verified", "diamond", "standard", "hard", "text", "plus",
     "lite", "flash", "mini", "base", "instruct", "chat", "reasoning",
+    # RC11 (run-28 gap 2): "SWE-bench Multilingual" is a variant, not a
+    # different benchmark — without it the 77.00 multilingual score
+    # pools with the 80.89 verified score under variant "".
+    "multilingual",
 )
 _VARIANT_RE = re.compile(r"\b(" + "|".join(_VARIANT_TOKENS) + r")\b", re.I)
 
@@ -1321,6 +1379,8 @@ def _unit_of(raw: str) -> str:
 _BENCHMARK_KEYS = frozenset({
     "gpqa", "swe-bench", "humaneval", "mmlu-pro", "mmlu", "mmmu", "aime",
     "gsm8k", "math", "arc-agi", "hle", "gdpx", "aa-lcr", "kingbench",
+    # RC11 (run-28 gap 2): BFCL/FCL v4.
+    "bfcl",
 })
 _VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)?)\b", re.I)
 # A bare number followed by a count word is a count, not an unspecified
@@ -1414,6 +1474,29 @@ _RESCAN_NUMBER_RE = re.compile(
 )
 
 
+def _intervening_benchmark(span: str, key: str) -> str:
+    """The first benchmark name in span that is not `key`, or "".
+
+    Mapped names resolve via the entity map; phrase-list and
+    CamelCase names are benchmarks in their own right — an unmapped
+    one still owns its scores, so a rescan must not cross it. The
+    entity's own name (same key) never counts."""
+    hits = []
+    for m in _GENERIC_BENCHMARK_PHRASE_RE.finditer(span):
+        hits.append((m.start(), m.group(0)))
+    for m in re.finditer(r"\b(" + _BENCHMARK_NAMES_RE + r")\b", span, re.I):
+        hits.append((m.start(), m.group(0)))
+    for m in _GENERIC_CAMEL_RE.finditer(span):
+        if m.group(0).lower() not in _GENERIC_BENCH_ORG_STOPLIST:
+            hits.append((m.start(), m.group(0)))
+    for _pos, name in sorted(hits):
+        norm = _normalize_entity_key(name)
+        if norm and norm[0] == key:
+            continue
+        return name
+    return ""
+
+
 def _rescan_inline_score(text: str, m: "re.Match[str]", key: str, label: str, variant: str, _add) -> None:
     """After a setting number, find the real score later in the same line.
 
@@ -1438,6 +1521,18 @@ def _rescan_inline_score(text: str, m: "re.Match[str]", key: str, label: str, va
         raw_val = nm.group(1).strip()
         if not raw_val or raw_val == ".":
             continue
+        # RC11 (run-28 gap 2): the rescan must not cross another
+        # benchmark name — "SWE-bench Verified, SWE-bench
+        # Multilingual, Terminal-Bench 2.0 and 2.1 ... 69.66" lists
+        # benchmarks; a number after the list belongs to a later
+        # benchmark, not to the entity the scan started from. Stop.
+        if _intervening_benchmark(text[m.start():num_start], key):
+            return
+        # RC11 (run-28 gap 2): a version-list continuation
+        # ("Terminal-Bench 2.0 and 2.1") is another version, not a
+        # score — skip it and keep looking.
+        if re.search(r"\b\d\.\d\s+and\s*$", text[max(0, num_start - 12):num_start]):
+            continue
         if _is_version_number(text, num_start):
             continue
         # v1.8.7: a model/benchmark version token ("Fable 5.2", "OSWorld
@@ -1454,10 +1549,7 @@ def _rescan_inline_score(text: str, m: "re.Match[str]", key: str, label: str, va
         # v1.8.7: the score belongs to the model named just before it
         # ("Fable 5.2 74.2%" is Fable 5.2's score) — record the
         # subject so two models' scores on one benchmark never lump.
-        subject = ""
-        model_tok = _model_token_before(text, num_start)
-        if model_tok:
-            subject = _model_slug(model_tok)
+        subject = _mapped_subject(text, num_start)
         # v1.8.10a (RC10a items 1–3): the rescanned score carries the
         # same identity as a directly-minted one — a denominator after
         # "out of", a bare endpoint adjective, a threshold qualifier.
@@ -1473,7 +1565,8 @@ def _rescan_inline_score(text: str, m: "re.Match[str]", key: str, label: str, va
              subject=subject,
              denominator=_out_m.group(1) if _out_m else "",
              endpoint=_bare_endpoint(text[max(0, num_start - 30):num_start]),
-             qualifier=_benchmark_qualifier(text, num_start))
+             qualifier=_benchmark_qualifier(text, num_start),
+             mode=_mode_in_line(text, num_start))
         return
 
 
@@ -1514,10 +1607,21 @@ _MODEL_FAMILY_WORDS = frozenset({
     "inkling", "ernie", "kimi",
 })
 _MODEL_TOKEN_RE = re.compile(
-    r"\b((?:Claude\s+)?(?:Fable|Mythos|Opus|Sonnet|Gemini|Grok|Llama|Mistral|Qwen|DeepSeek|Inkling|ERNIE|Astra|Carbon|Argon|Neon|Hydrogen)"
-    r"(?:\s+\d+(?:\.\d+)?(?:\s+(?:Astra|Carbon|Argon|Neon|Hydrogen|Cyber|Sol))?)?"
+    r"\b((?:Claude\s+)?(?:Fable|Mythos|Opus|Sonnet|Gemini|Grok|Llama|Mistral|Qwen|DeepSeek|Inkling|ERNIE|Astra|Carbon|Argon|Neon|Hydrogen|GigaChat|Bison|Decider|GLM)"
+    # RC11 (runs 28–30): a version may carry a "V" prefix ("DeepSeek
+    # V4 Flash", "GigaChat 4") and a trailing size letter ("Bison
+    # 31B") or word ("Flash", "Ultra"); hyphenated versioned names
+    # ("Celeris-1.1", "LingSante-3.1-flash") and lowercase-letter
+    # versions ("d1.3-ultra") are model tokens too — without them
+    # those models never own a subject, so their prices and scores
+    # pool under subject "". The version separator may also be a
+    # hyphen ("GLM-5.3", "Qwen-3.5") — without it GLM-5.3's 86.67
+    # reads as the flagship's score.
+    r"(?:[\s-][Vv]?\d+(?:\.\d+)?[A-Za-z]?(?:\s+(?:Astra|Carbon|Argon|Neon|Hydrogen|Cyber|Sol|Flash|Ultra))?)?"
     r"|GPT-?\d+(?:\.\d+)?(?:\s+(?:Astra|Carbon|Cyber|Sol))?"
-    r"|Kimi\s+K\d+(?:\.\d+)?)\b"
+    r"|Kimi\s+K\d+(?:\.\d+)?"
+    r"|(?:Celeris|LingSante)-\d+(?:\.\d+)?(?:-[A-Za-z]+)?"
+    r"|[a-z]\d+(?:\.\d+)?-(?:ultra|flash|mini|pro|lite|base|chat|instruct))\b"
 )
 # v1.8.10b (RC10b, run-26 gap 3 follow-on): Kimi is a real model
 # family (Moonshot AI — Kimi K2, Kimi K3.1), and "Kimi K3.1" matched
@@ -1566,6 +1670,60 @@ def _model_token_before(text: str, num_start: int, window: int = 40) -> str:
         if before[m.end():].strip() == "":
             best = m.group(1)
     return best
+
+
+_DESIGNATED_MODEL_RE = re.compile(
+    r"\b(?:the\s+)?(\d+)B\s+model\b|\b(?:the\s+)?(compact|small)\s+model\b", re.I)
+
+
+def _mapped_subject(text: str, num_start: int) -> str:
+    """The measured subject for a mapped claim: the model token
+    immediately before the number, else a size/designation model
+    ("the 37B model", "the compact model") named earlier in the
+    same line. A designation only counts when the document also
+    names a LARGER size-designated model — the flagship (708B) is
+    the default subject and stays unstated, so its figures still
+    meet the primary's; only the smaller variant partitions apart
+    (RC11, run-28 gap 2: the 37B model's 70.80/72.00 and GLM-5.3's
+    86.67 must not pool with the flagship's 80.89/79.55, or the
+    "one source reports several values" gap swallows both the
+    BFCL conflict and the SWE-bench alignment). Returns the
+    subject slug, or ""."""
+    model_tok = _model_token_before(text, num_start)
+    if model_tok:
+        return _model_slug(model_tok)
+    # Same-clause model token: "the same table lists GLM-5.3 at
+    # 86.67" names the model a few words before the number ("at"
+    # between) — the adjacent-token rule misses it. Only within the
+    # current clause (cut at the last sentence boundary) and within
+    # 25 chars of the number, so a rival named in an earlier
+    # sentence ("...for GigaChat 3.5. Its reported Reasoning results
+    # also include 80.89%...") never becomes the subject.
+    clause_start = max(0, num_start - 80)
+    for m in re.finditer(r"[.!?;]\s+(?=[A-Z])|\n", text[clause_start:num_start]):
+        clause_start = clause_start + m.end()
+    clause = text[clause_start:num_start]
+    best_tok = ""
+    for m in _MODEL_TOKEN_RE.finditer(clause):
+        if num_start - (clause_start + m.end()) <= 25:
+            best_tok = m.group(1)
+    if best_tok:
+        return _model_slug(best_tok)
+    line_start = text.rfind("\n", 0, num_start) + 1
+    before = text[max(line_start, num_start - 300):num_start]
+    best = None
+    for m in _DESIGNATED_MODEL_RE.finditer(before):
+        best = m
+    if best is None:
+        return ""
+    if best.group(2):
+        return best.group(2).lower() + "-model"
+    size = int(best.group(1))
+    sizes = [int(m.group(1)) for m in
+             re.finditer(r"\b(\d+)B\s+model\b", text)]
+    if sizes and size < max(sizes):
+        return f"{size}b-model"
+    return ""
 
 
 def _is_model_version_number(text: str, num_start: int, num_end: int) -> bool:
@@ -1640,9 +1798,26 @@ def _number_in_benchmark_parens(text: str, num_start: int) -> bool:
     named before the open paren, not to a benchmark named after it
     in the same sentence. v1.8.9 (run-20 gap 6): the reverse pass
     claimed the 84.0% for HLE because "HLE-Diamond" followed it,
-    while its own benchmark sat in the parens before it."""
-    before = text[max(0, num_start - 40):num_start]
-    m = re.search(r"([A-Za-z][\w\-']*(?:\s+[A-Za-z][\w\-']*){0,2})\s*\(\s*$", before)
+    while its own benchmark sat in the parens before it.
+    RC11 (run-28 gap 2): the paren need not be immediately before
+    the number — "LiveCodeBench v6 (85.00% against 65.00%)" puts
+    the rival's figure inside the same parens, two numbers in, so
+    walk back to the nearest unmatched "(" (up to 120 chars)."""
+    depth = 0
+    open_pos = -1
+    for i in range(num_start - 1, max(-1, num_start - 121), -1):
+        ch = text[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                open_pos = i
+                break
+            depth -= 1
+    if open_pos == -1:
+        return False
+    before = text[max(0, open_pos - 40):open_pos]
+    m = re.search(r"([A-Za-z][\w\-']*(?:\s+[A-Za-z][\w\-']*){0,2})\s*$", before)
     if not m:
         return False
     name = m.group(1)
@@ -1870,6 +2045,48 @@ def reconcile_timelines(analyzed_docs: List[Dict]) -> List[Dict]:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+# Context-window claims (RC11, run-30 gap A1): a model's context
+# window is a comparable figure ("| Context window | 1M tokens |"
+# vs "max_position_embeddings to 262,144"), but the generic pass
+# mints it as a bare task_count/tokens claim with no identity, so a
+# 1M-vs-262,144 disagreement never surfaces. This dedicated pass
+# mints key "context-window" (unit tokens) from three shapes only:
+# a config assignment, a "context window/length ... N tokens"
+# statement, and an "N-token (context) window". A line that states
+# two windows ("Maximum context length 262,144 vs 1,048,576" — the
+# run-28 Table 1 row, GigaChat 3.5 vs GigaChat 4) is skipped whole:
+# the pair is ambiguous without the row's column mapping, and the
+# two models' windows must never pool. Markdown headings are skipped
+# too ("## Where the 1M context claim gets fuzzy" is a heading about
+# the claim, not a window statement).
+_CONTEXT_WINDOW_NUM = r"(\d[\d,]*(?:\.\d+)?[MK]?)"
+_CONTEXT_WINDOW_RES = (
+    re.compile(r"max_position_embeddings\s*(?:to|=|:)\s*" + _CONTEXT_WINDOW_NUM, re.I),
+    re.compile(r"context\s+(?:window|length)\b[^.\n]{0,40}?\b" + _CONTEXT_WINDOW_NUM + r"\s*tokens?\b", re.I),
+    re.compile(_CONTEXT_WINDOW_NUM + r"\s*-\s*token\s+(?:context\s+)?window\b", re.I),
+)
+_CONTEXT_WINDOW_VS_RE = re.compile(r"\d[\d,]*\s+vs\s+\d", re.I)
+
+
+def _context_window_value(raw: str) -> Optional[float]:
+    """A context-window surface ("1M", "262,144", "1,048,576") as a
+    token count, or None. The raw surface is kept as raw_value (see
+    the _add call) so the generic pass's (sentence, value) dedup
+    still sees the original text."""
+    clean = raw.replace(",", "").strip()
+    if not clean:
+        return None
+    mult = 1.0
+    if clean[-1] in ("M", "m"):
+        mult, clean = 1_000_000.0, clean[:-1]
+    elif clean[-1] in ("K", "k"):
+        mult, clean = 1_000.0, clean[:-1]
+    try:
+        return float(clean) * mult
+    except ValueError:
+        return None
+
+
 # A stock exchange can be the venue of a listing without being a measured index.
 _VENUE_MENTION = re.compile(
     r"\bNasdaq(?:\s+Global\s+(?:Select\s+)?Market|\s+debut|\s+under\s+(?:the\s+)?(?:ticker|symbol))\b", re.I)
@@ -1949,8 +2166,14 @@ def extract_numeric_claims(
     def _add(key: str, label: str, raw_val: str, context: str, unit_override: str = "",
              version: str = "", shot_count: Optional[int] = None, variant: str = "",
              subject: str = "", era: str = "", effort: str = "",
-             denominator: str = "", endpoint: str = "", qualifier: str = "") -> None:
-        numeric = _parse_value(raw_val)
+             denominator: str = "", endpoint: str = "", qualifier: str = "",
+             mode: str = "", numeric_value: Optional[float] = None) -> None:
+        # RC11 (run-28 gap 2): numeric_value overrides _parse_value
+        # when the raw surface does not parse ("1M" -> 1,000,000 for
+        # the context-window pass) — the raw surface is kept as
+        # raw_value, so generic-pass dedup by (sentence, value) still
+        # sees the original text.
+        numeric = numeric_value if numeric_value is not None else _parse_value(raw_val)
         if numeric is None:
             return
         if key == "nasdaq" and _VENUE_MENTION.search(context):
@@ -1983,7 +2206,11 @@ def extract_numeric_claims(
         # threshold ("below 0.8") vs a point ("0.8") are DIFFERENT
         # assertions too — the dedup key carries the qualifier, so a
         # ceiling and a point never collapse into one claim.
-        dedup   = (key, numeric, variant, subject, era, effort, endpoint, qualifier)
+        # RC11 (run-28 gap 2): the same key and value in Reasoning
+        # vs Instant mode are DIFFERENT measurements too — the dedup
+        # key carries the mode, so 73.28 (Reasoning) and 63.62
+        # (Instant) never collapse into one claim.
+        dedup   = (key, numeric, variant, subject, era, effort, endpoint, qualifier, mode)
         if dedup in seen:
             idx = seen[dedup]
             if claims[idx].get("shot_count") is None and shot_count is not None:
@@ -2010,6 +2237,7 @@ def extract_numeric_claims(
             "denominator":   denominator,
             "endpoint":      endpoint,
             "qualifier":     qualifier,
+            "mode":          mode,
             "context":       context[:120],
         })
 
@@ -2030,10 +2258,7 @@ def extract_numeric_claims(
         # followed by a count word ("12% on 206 tasks") is still a %.
         bare = _unit_of(raw_val) == ""
         count_after = bare and _count_after(text, m.end())
-        subject = ""
-        model_tok = _model_token_before(text, m.start(2))
-        if model_tok:
-            subject = _model_slug(model_tok)
+        subject = _mapped_subject(text, m.start(2))
         # v1.8.10a (RC10a items 1–3): a colon line can state a fraction
         # ("KingBench: 33.2 out of 60"), a bare endpoint ("GPQA
         # baseline: 47.6") or a threshold ("GPQA: below 0.8") — the
@@ -2049,7 +2274,8 @@ def extract_numeric_claims(
              subject=subject,
              denominator=_out_m.group(1) if _out_m else "",
              endpoint=_bare_endpoint(label_fragment),
-             qualifier=_benchmark_qualifier(text, m.start(2)))
+             qualifier=_benchmark_qualifier(text, m.start(2)),
+             mode=_mode_in_line(text, m.start(2)))
 
     # Pass 2 — inline patterns (catches prose and snapshot lines)
     for m in _INLINE_ENTITY_RE.finditer(text):
@@ -2098,6 +2324,17 @@ def extract_numeric_claims(
         frag = text[m.start():m.end()]
         between = frag[ematch.end():m.start(2) - m.start()]
         variant = _benchmark_variant(key, ematch.group(0), between)
+        if key in _BENCHMARK_KEYS:
+            # RC11 (run-28 gap 2): "BFCL v4 against 73.12%" — the
+            # value after "against" is the compared-against model's
+            # figure, not this benchmark's score. Skip it (no rescan:
+            # the rival's figure is not ours to claim). "against all
+            # odds" never trips it — the guard needs "against" at the
+            # end of the span or a model token after it.
+            _against_m = re.search(r"\bagainst\b", between, re.I)
+            if _against_m and (re.search(r"\bagainst\s*$", between) or
+                               _MODEL_TOKEN_RE.search(between[_against_m.end():])):
+                continue
         if key in _BENCHMARK_KEYS and _is_setting_number(text, m.start(2)):
             # The number is a measurement setting, not a score — look
             # for the real score later in the same line instead of
@@ -2142,6 +2379,14 @@ def extract_numeric_claims(
             if re.match(r"\s+(?:minutes?|hours?|seconds?|days?|weeks?|steps?|tokens?|parameters?|layers?|questions?|tasks?|examples?|runs?)\b",
                         _after_num, re.I):
                 continue
+            # RC11 (run-28 gap 2): a hyphen-duration modifier
+            # ("(7-hour timeout)") is the same non-score as the
+            # space form above — the 7 is a duration, not a score.
+            # Rescan for the real score later in the line.
+            if re.match(r"-\s*(?:minutes?|hours?|seconds?|days?|weeks?)\b",
+                        _after_num, re.I):
+                _rescan_inline_score(text, m, key, label, variant, _add)
+                continue
             if re.search(r"\bout of\s*$", _before_num):
                 continue
         # Same bare-number count rule as the colon pass (Sieve gap
@@ -2149,10 +2394,7 @@ def extract_numeric_claims(
         bare = _unit_of(raw_val) == ""
         count_after = bare and _count_after(text, m.end())
         # v1.8.7: the score belongs to the model named just before it.
-        subject = ""
-        model_tok = _model_token_before(text, m.start(2))
-        if model_tok:
-            subject = _model_slug(model_tok)
+        subject = _mapped_subject(text, m.start(2))
         # v1.8.10 (RC10, run-25 gap 4): "from X to Y" pairs mint BOTH
         # endpoints under the same benchmark key ("AIME25 from 19.17
         # to 30.42", "GPQA-Diamond from 47.58 to 56.26") — the old
@@ -2183,7 +2425,8 @@ def extract_numeric_claims(
              denominator=_out_m.group(1) if _out_m else "",
              endpoint="before" if _to_m else _bare_endpoint(
                  text[max(0, m.start(2) - 30):m.start(2)]),
-             qualifier=_benchmark_qualifier(text, m.start(2)))
+             qualifier=_benchmark_qualifier(text, m.start(2)),
+             mode=_mode_in_line(text, m.start(2)))
         if _to_m:
             _add(key, label, _to_m.group(1), m.group(0),
                  unit_override="count" if count_after else "",
@@ -2191,7 +2434,8 @@ def extract_numeric_claims(
                  shot_count=_shot_count_for_match(text, m, 2),
                  variant=variant,
                  subject=subject,
-                 endpoint="after")
+                 endpoint="after",
+                 mode=_mode_in_line(text, m.start(2)))
 
     # Pass 3 — benchmark-reverse: "61.3% on GPQA" (score precedes the name)
     for m in _BENCHMARK_REVERSE_RE.finditer(text):
@@ -2211,14 +2455,17 @@ def extract_numeric_claims(
             # HLE-Diamond" — the 84.0% is RiemannBench's parenthesized
             # score, not HLE's; the reverse pass must not claim it.
             continue
+        # RC11 (run-28 gap 2): another number between this value and
+        # the benchmark name means the value belongs to an earlier
+        # clause — "73.12% for DeepSeek V4 Flash 0731, 80.33% on
+        # IFBench" must not mint 73.12 as IFBench's score.
+        if re.search(r"\d", text[m.end(1):m.start(2)]):
+            continue
         entity = _normalize_entity_key(m.group(2).strip())
         if entity is None:
             continue
         key, label, ematch = entity
-        subject = ""
-        model_tok = _model_token_before(text, m.start(1))
-        if model_tok:
-            subject = _model_slug(model_tok)
+        subject = _mapped_subject(text, m.start(1))
         # v1.8.10a (RC10a items 1–3): bare endpoint adjectives and
         # threshold qualifiers apply here too — and so does the "out of"
         # denominator ("scored 33.2 out of 60 on KingBench 4" is minted
@@ -2226,13 +2473,14 @@ def extract_numeric_claims(
         _out_m = re.match(r"\s+out\s+of\s+(\d+(?:\.\d+)?)",
                           text[m.end(1):m.end(1) + 15])
         _add(key, label, raw_val, m.group(0),
-             version=_benchmark_version(key, m.group(0)),
+             version=_benchmark_version(key, m.group(0) + text[m.end():m.end() + 10]),
              shot_count=_shot_count_for_match(text, m, 1),
              variant=_benchmark_variant(key, ematch.group(0), "", text[m.end():m.end() + 20]),
              subject=subject,
              denominator=_out_m.group(1) if _out_m else "",
              endpoint=_bare_endpoint(text[max(0, m.start(1) - 30):m.start(1)]),
-             qualifier=_benchmark_qualifier(text, m.start(1)))
+             qualifier=_benchmark_qualifier(text, m.start(1)),
+             mode=_mode_in_line(text, m.start(1)))
 
     # Pass 3b — score fractions (v1.8.10, RC10 run-25 gap 5): "scored
     # 33.2/60 on KingBench 4" — the numerator is the score, the
@@ -2265,10 +2513,7 @@ def extract_numeric_claims(
         key, label, ematch = _ent
         if key not in _BENCHMARK_KEYS:
             continue
-        subject = ""
-        model_tok = _model_token_before(text, m.start(1))
-        if model_tok:
-            subject = _model_slug(model_tok)
+        subject = _mapped_subject(text, m.start(1))
         _add(key, label, m.group(1), _line,
              denominator=m.group(2),
              version=_benchmark_version(key, _line),
@@ -2276,7 +2521,8 @@ def extract_numeric_claims(
              # v1.8.10a (RC10a items 2–3): a fraction can also carry a
              # bare endpoint adjective or a threshold qualifier.
              endpoint=_bare_endpoint(text[max(0, m.start(1) - 30):m.start(1)]),
-             qualifier=_benchmark_qualifier(text, m.start(1)))
+             qualifier=_benchmark_qualifier(text, m.start(1)),
+             mode=_mode_in_line(text, m.start(1)))
 
     # Pass 4 — pricing rows: a $ amount is a pricing claim only when
     # pricing words sit within ~60 chars, so market prices never match.
@@ -2361,8 +2607,18 @@ def extract_numeric_claims(
             continue
         window_start = max(0, m.start() - 60)
         window = text[window_start:m.end() + 60]
+        # RC11 (run-29 gap A4): a bare $ in a price-table row past the
+        # first two rows carries no pricing word within ±60 chars
+        # ("Liquid AI d1.2-ultra, 74.8, US$133, 218 ms.") — the gate
+        # would drop the whole row. A $ on the line immediately after
+        # a tiered $ passes the gate on the table's authority; the
+        # tier inheritance below (same line rule) then gives it the
+        # table's tier. A $ anywhere else still needs a pricing word.
         if not _PRICING_WORDS_RE.search(window):
-            continue
+            cur_line = text.count("\n", 0, m.start())
+            if not (prev_amount.get("tier")
+                    and prev_amount.get("line") == cur_line - 1):
+                continue
         dollar_pos = m.start() - window_start
         # The amount itself ends after its digits (and any decimal
         # point): sentence/forward scans start there, not at the $
@@ -2522,6 +2778,27 @@ def extract_numeric_claims(
                         and re.search(r"\b(?:against|vs\.?)\b", between_prev):
                     tier = prev_amount["tier"]
         if not tier:
+            # RC11 (run-29 gap A4): table-row tier inheritance — a
+            # bare $ in a price-table row ("Base Labs Bison 31B,
+            # 75.9, US$345, 154 ms.") takes the tier of the previous
+            # row's $ when that $ is on the immediately preceding
+            # line, this line carries no tier word of its own, and
+            # this $ is the first $ on its line. The row's model
+            # names its subject (below), so the inherited tier never
+            # merges models — the $345 stays Bison's, the $133 stays
+            # d1.3-ultra's. A prose $ ("against medians of US$137")
+            # never inherits: its previous line carries no $.
+            cur_line = text.count("\n", 0, m.start())
+            if prev_amount.get("tier") and prev_amount.get("line") == cur_line - 1:
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                line_end = text.find("\n", m.end())
+                line = text[line_start:line_end if line_end != -1 else len(text)]
+                if "$" not in text[line_start:m.start()] and not any(
+                        wr.search(line) for wr in
+                        (_INPUT_WORD_RE, _OUTPUT_WORD_RE, _CACHED_WORD_RE,
+                         _CACHE_WORD_RE, _BATCH_WORD_RE, _PER_TASK_RE)):
+                    tier = prev_amount["tier"]
+        if not tier:
             # Sentence-level per-task: a "$X" introduced by "for" in
             # a sentence that names a per-task price elsewhere ("61.82
             # for $9.08 per task, against 59.11 for $10.04 ... (48.21
@@ -2612,7 +2889,10 @@ def extract_numeric_claims(
             key, label = "pricing", "Pricing"
         _add(key, label, m.group(1), window.strip()[:120], unit_override="$",
              subject=subject, era=era, effort=effort)
-        prev_amount = {"tier": tier, "era": era, "end": m.end()}
+        # RC11 (run-29 gap A4): record the line index so the next
+        # row of a price table can inherit this amount's tier.
+        prev_amount = {"tier": tier, "era": era, "end": m.end(),
+                       "line": text.count("\n", 0, m.start())}
 
     # Pass 5 — benchmark table rows (v1.8.7, Arch gate point 1): a
     # list-item row names a benchmark and then a run of model scores.
@@ -2627,7 +2907,63 @@ def extract_numeric_claims(
         display = label[1] if label else row["benchmark_name"]
         _add(key, display, row["raw"], row["line"][:120],
              version=row["version"], variant=row["variant"],
-             subject=row["model_slug"])
+             subject=row["model_slug"],
+             mode=_mode_in_line(row["line"],
+                                max(0, row["line"].find(row["raw"]))))
+
+    # Pass 6 — context window (RC11, run-30 gap A1): see
+    # _CONTEXT_WINDOW_RES above. The subject is the model token (or
+    # smaller-variant designation) in the line; a line with no model
+    # token mints subject "" — the primary's 1M and OrcaRouter's
+    # 262,144 then meet in one partition and conflict, while a
+    # GigaChat 3.5 vs GigaChat 4 row is skipped by the vs rule and
+    # never pools. The raw surface ("1M", "262,144") is kept as
+    # raw_value with the normalized count passed as numeric_value,
+    # so the generic pass's (sentence, value) dedup still sees the
+    # original text and never double-mints the figure as tokens.
+    _cw_pos = 0
+    for _cw_idx, _cw_line in enumerate(text.split("\n")):
+        _cw_start = _cw_pos
+        _cw_pos += len(_cw_line) + 1
+        # A feed file's first line is its headline ("Sber Releases
+        # GigaChat 4 With 1M-Token Window...") — a headline about a
+        # window is not a window statement, and its "1M-Token Window"
+        # would otherwise mint a false 1,000,000. The skip applies
+        # ONLY to the "N-token window" headline pattern
+        # (_CONTEXT_WINDOW_RES[2]): a first-line data statement
+        # ("max_position_embeddings to 262,144", a "| Context window
+        # | 1M tokens |" table row) still mints.
+        if _cw_idx == 0:
+            _cw_res = _CONTEXT_WINDOW_RES[:2]
+        else:
+            _cw_res = _CONTEXT_WINDOW_RES
+        if _cw_line.lstrip().startswith("#"):
+            continue
+        if _CONTEXT_WINDOW_VS_RE.search(_cw_line):
+            continue
+        for _cw_rx in _cw_res:
+            for _cw_m in _cw_rx.finditer(_cw_line):
+                _cw_val = _context_window_value(_cw_m.group(1))
+                if _cw_val is None:
+                    continue
+                _cw_num = _cw_start + _cw_m.start(1)
+                _cw_subj = _mapped_subject(text, _cw_num)
+                if not _cw_subj:
+                    # The line's own model, named at its start
+                    # ("LingSante-3.1-air-VL has ... Its model card
+                    # lists a 256,000-token context window") — the
+                    # nearest model token in the line before the
+                    # number. Without it the air-VL window pools
+                    # under subject "" with the flash's 1M/262,144.
+                    _cw_before = text[max(_cw_start, _cw_num - 300):_cw_num]
+                    _cw_best = ""
+                    for _cw_tok in _MODEL_TOKEN_RE.finditer(_cw_before):
+                        _cw_best = _cw_tok.group(1)
+                    if _cw_best:
+                        _cw_subj = _model_slug(_cw_best)
+                _add("context-window", "Context window", _cw_m.group(1),
+                     _cw_line[:120], unit_override="tokens",
+                     subject=_cw_subj, numeric_value=_cw_val)
 
     if dropped_out is not None:
         dropped_out.extend(dropped)
@@ -2778,8 +3114,21 @@ _GENERIC_METRIC_CUES = [
     (re.compile(r"\bsessions?\b", re.I), "sessions"),
     (re.compile(r"\bretention\b", re.I), "retention"),
     # "48.5% on ExploitGym": a number followed by "on <Benchmark>" is
-    # a score on that benchmark.
-    (re.compile(r"\bon\s+[A-Z][a-z]+(?:[A-Z][a-z]+)+\b"), "score"),
+    # a score on that benchmark. RC11 (run-30 gap 2): the name may be
+    # all-caps ("on BFCL", "on GPQA") or hyphenated ("on
+    # HLE-with-tools", "on Terminal-Bench") — the CamelCase-only form
+    # missed those, so 72.22 benched to the NEXT number's benchmark.
+    (re.compile(r"\bon\s+(?:[A-Z][a-z]+(?:[A-Z][a-z]+)+|[A-Z]{3,}(?:-[A-Za-z0-9]+)*|[A-Z][A-Za-z]*(?:-[A-Z][A-Za-z]*)+)\b"), "score"),
+    # RC11 (run-30 gap 2): a lowercase "figure" names a score
+    # ("HealthBench Professional — 65.72, the highest figure in that
+    # row"). Singular and lowercase only, so "Figure 3" labels and
+    # "figures show 20 models" never fire it — and never possessive
+    # ("The figure's alt text" is a chart, not a number).
+    (re.compile(r"\bfigure(?!'s)\b"), "score"),
+    # RC11 (run-27 gap 1): latency is a measurement ("reduces chassis
+    # control latency by 78%", "whole-vehicle latency down about
+    # 50%") — without a cue those percentages never mint at all.
+    (re.compile(r"\blatenc(?:y|ies)\b", re.I), "latency"),
     (re.compile(r"\btasks?\b", re.I), "tasks"),
     (re.compile(r"\btargets?\b", re.I), "targets"),
     (re.compile(r"\bgrants?\b", re.I), "grants"),
@@ -2818,6 +3167,8 @@ _GENERIC_FAMILY_LABELS = {
     "size": "size", "duration": "duration",
     "parameters": "parameters", "layers": "layers", "context": "context",
     "perplexity": "perplexity",
+    # RC11 (run-27 gap 1): latency.
+    "latency": "latency",
 }
 # Count-noun families (v1.8.7): a non-integer bare decimal (0.838,
 # 61.82) is a measurement, never a count of these — the decimal guard
@@ -2939,6 +3290,56 @@ def _superlative_label_in_span(span: str, raw: str, value) -> Optional[str]:
         return None
     _m = _SUPERLATIVE_LABEL_RE.search(span[max(0, pos - 40):pos])
     return _m.group(0) if _m else None
+
+
+_MODE_RE = re.compile(r"\b(Reasoning|Instant)\s+mode\b", re.I)
+
+
+def _mode_in_line(text: str, num_start: int) -> str:
+    """The evaluation mode for a number in its own sentence, or "".
+
+    RC11 (run-28 gap 2): GigaChat 4 reports every benchmark in two
+    modes — the Reasoning table and the "Instant mode:" line — and
+    the two figures for one benchmark (FCL v4 73.28 vs 63.62,
+    SWE-bench Verified 80.89 vs 80.82) are different measurements,
+    not a disagreement. Only Instant is recorded: Reasoning is the
+    default mode, so an unstated mode and a stated Reasoning mode
+    are the same partition, while an explicitly Instant figure
+    partitions apart. The mode word is the nearest "Reasoning mode"
+    / "Instant mode" in the number's own SENTENCE (either direction,
+    by character distance); a line-leading "Instant mode:" governs
+    the whole line, which is one sentence. Sentence scope matters:
+    a long paragraph can hold both modes ("...in Reasoning mode
+    and 60.47% in Instant mode... Its reported Reasoning results
+    also include 80.89%...") — the 80.89 belongs to its own
+    sentence, not to the Instant figure two sentences back.
+    "Reasoning and Instant modes" in a general statement does not
+    match (the plural falls outside the pattern)."""
+    line_start = text.rfind("\n", 0, num_start) + 1
+    line_end = text.find("\n", num_start)
+    line_end = len(text) if line_end == -1 else line_end
+    # Sentence bounds inside the line: a boundary is [.!?] + space +
+    # uppercase, or a newline (decimals like "80.89" never qualify —
+    # the char after is a digit or lowercase). A semicolon is NOT a
+    # boundary: a mode list is semicolon-separated ("Instant mode:
+    # SWE-bench Verified 80.82 vs 39.70; ...; FCL v4 63.62 vs 51.57")
+    # and the mode word governs the whole list.
+    sent_start = line_start
+    for m in re.finditer(r"[.!?]\s+(?=[A-Z])", text[line_start:num_start]):
+        sent_start = line_start + m.end()
+    sent_end = line_end
+    for m in re.finditer(r"[.!?](?=\s+[A-Z])", text[num_start:line_end]):
+        sent_end = num_start + m.start()
+        break
+    sentence = text[sent_start:sent_end]
+    pos = num_start - sent_start
+    best = ""
+    best_dist = None
+    for m in _MODE_RE.finditer(sentence):
+        dist = abs(m.start() - pos)
+        if best_dist is None or dist < best_dist:
+            best, best_dist = m.group(1).lower(), dist
+    return "instant" if best == "instant" else ""
 
 
 def _benchmark_qualifier(text: str, num_start: int) -> str:
@@ -3071,6 +3472,10 @@ _GENERIC_BENCH_ORG_STOPLIST = {
     "openai", "google", "microsoft", "mozilla", "meta", "amazon",
     "anthropic", "deepmind", "mistral", "cisco", "teamsrunner",
     "multirunconfig", "toolargsmatcher",
+    # RC11 (run-28 gap 2): model/lab names, not benchmarks — without
+    # them "for DeepSeek" attaches a score to bench=deepseek and
+    # "GigaChat" reads as a benchmark, pooling unrelated scores.
+    "deepseek", "gigachat",
     # v1.8.8 r2: a qualifier, not a benchmark ("SWE-bench Verified",
     # "OSWorld-Verified") — left in the named set it defeats the
     # exactly-one rule and blocks the real benchmark attaching.
@@ -3142,6 +3547,17 @@ def _generic_is_version(sentence: str, start: int, end: int) -> bool:
                 r"|claude|chrome|node|npm|pip|java|go|rust|app|os|ios|android"
                 r"|linux|windows|macos)\s*$", before, re.I):
             return True
+        # RC11 (run-27 gap 3): a dotted number directly after a
+        # two-word capitalized product name is its version ("NOMI
+        # Intelligence 4.0", "World Model 3.0") — unless the name is
+        # a known benchmark ("Decision Index 76.4", "GPQA Diamond
+        # 82.83" are scores, not versions).
+        _before30 = sentence[max(0, start - 30):start]
+        _tw = re.search(r"\b([A-Z][A-Za-z0-9]*\s+[A-Z][a-z]+)\s*$", _before30)
+        if _tw:
+            _name = _tw.group(1)
+            if not _generic_benchmark_phrase(_name) and not _normalize_entity_key(_name):
+                return True
     return False
 
 
@@ -3151,7 +3567,41 @@ _GENERIC_DURATION_RE = re.compile(
     r"\s*(?:hours?|minutes?|seconds?|days?|weeks?|months?|years?)\b", re.I)
 
 
-def _generic_numbers_in(sentence: str) -> List[Dict]:
+# RC11 (run-29 gap 3): count/measurement nouns that may follow a
+# magnitude letter ("420M tokens", "2B parameters", "128K context").
+# A bare size descriptor ("8B model", "560B Medical", "31B answers")
+# is NOT a count — the model size in a name is not 31 billion of
+# anything. "model" (singular) is deliberately absent: "8B model"
+# is one model of size 8B, while "2B models" is a count of models.
+_GENERIC_MAGNITUDE_COUNT_NOUNS = {
+    "token", "tokens", "parameter", "parameters", "param", "params",
+    "user", "users", "person", "people", "question", "questions",
+    "task", "tasks", "models", "example", "examples", "sample",
+    "samples", "item", "items", "entry", "entries", "run", "runs",
+    "agent", "agents", "system", "systems", "document", "documents",
+    "record", "records", "file", "files", "line", "lines", "word",
+    "words", "character", "characters", "byte", "bytes", "call",
+    "calls", "request", "requests", "session", "sessions",
+    "conversation", "conversations", "message", "messages", "image",
+    "images", "video", "videos", "page", "pages", "search", "searches",
+    "query", "queries", "device", "devices", "sensor", "sensors",
+    "signal", "signals", "finding", "findings", "vulnerability",
+    "vulnerabilities", "exploit", "exploits", "flag", "flags", "test",
+    "tests", "benchmark", "benchmarks", "eval", "evals", "evaluation",
+    "evaluations", "fact", "facts", "block", "blocks", "module",
+    "modules", "component", "components", "feature", "features",
+    "candidate", "candidates", "target", "targets", "context",
+    "views", "downloads", "nodes", "prompts", "completions",
+}
+# Modifiers that may sit between a magnitude letter and its count
+# noun ("17B active parameters", "280B total parameters"), plus the
+# "per" that joins a per-unit count ("8B activated per token").
+_GENERIC_MAGNITUDE_MODIFIERS = {
+    "total", "active", "activated", "trainable", "sparse", "dense",
+}
+
+
+def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
     """Claim-candidate numbers in one sentence: digit numbers and
     number words, with positions, values, units and currency.
 
@@ -3167,6 +3617,11 @@ def _generic_numbers_in(sentence: str) -> List[Dict]:
     for m in _GENERIC_DIGIT_RE.finditer(sentence):
         currency, digits, suffix = m.group(1), m.group(2), (m.group(3) or "").strip()
         start, end = m.start(), m.end()
+        # RC11 (run-30 gap A1): the count noun the magnitude-letter
+        # rule finds for this number ("" unless the rule fires) —
+        # carried on the number dict so the caller can use it as the
+        # family instead of a nearer cue.
+        _magnitude_noun = ""
         if _generic_is_version(sentence, start, end):
             continue
         # v1.8.8 r2: a digit run glued to a preceding letter is part
@@ -3184,6 +3639,12 @@ def _generic_numbers_in(sentence: str) -> List[Dict]:
         # pooled it with the "six" of "six-hour" as an ExploitGym
         # task count.
         if before == "@":
+            continue
+        # RC11 (run-30 gap 3): a number assigned to a sampling
+        # parameter ("temperature=1.0", "top_p=0.95", "top_k=20") is
+        # a setting, not a measurement — skip numbers immediately
+        # preceded by "=" (with or without surrounding spaces).
+        if re.search(r"=\s*$", sentence[max(0, start - 3):start]):
             continue
         if after == "-" or after == ":" or before == ":":
             # v1.8.7: "30-day retention" is a retention claim, not a
@@ -3356,16 +3817,72 @@ def _generic_numbers_in(sentence: str) -> List[Dict]:
                 # v1.8.7: a magnitude letter on a non-currency number
                 # followed by a count noun ("420M tokens", "2B
                 # parameters") is a magnitude, not a version fragment.
-                # The next word must be a count noun, not a preposition
-                # or verb ("420M in revenue" is not a count).
                 # v1.8.10 (RC10, run-25 gap 6): "T" (trillion) joins
                 # B/M/K, and the next word may sit after a hyphen
                 # ("1M-token" — the word after "M" is "-token").
-                nxt = re.match(r"\s*-?\s*([A-Za-z]+)", sentence[end + 1:])
-                if nxt and nxt.group(1).lower() not in (
-                        "per", "in", "on", "at", "for", "of", "and", "or",
-                        "to", "is", "was", "are", "were", "with", "by",
-                        "from", "as", "than"):
+                # RC11 (run-29 gap 3): the following word must NAME a
+                # count — a magnitude letter on a model size ("Bison
+                # 31B answers", "560B Medical", "8B model") is the
+                # model's size, not a count of billions. The count
+                # noun may sit behind a modifier ("17B active
+                # parameters", "280B total parameters", "8B activated
+                # per token"); any other word ends the phrase.
+                _words = re.findall(r"[A-Za-z]+", sentence[end + 1:end + 41])
+                _mint = False
+                _magnitude_noun = ""
+                for _w in _words[:3]:
+                    _lw = _w.lower()
+                    if _lw in _GENERIC_MAGNITUDE_COUNT_NOUNS:
+                        _mint = True
+                        _magnitude_noun = _lw
+                        break
+                    if _lw in _GENERIC_MAGNITUDE_MODIFIERS or _lw == "per":
+                        continue
+                    break
+                if not _mint:
+                    # RC11 (run-30 gap A1): a relative clause that
+                    # attributes the count to the number ("572B, which
+                    # counts the multi-token-prediction parameters")
+                    # names the count too — the noun sits past the
+                    # three-word window, but the "which counts" ties
+                    # it to this number, unlike a bare later noun
+                    # ("560B Medical MoE ... 25 billion active
+                    # parameters" — the parameters belong to the 25
+                    # billion, not the 560B, and no "which counts"
+                    # ties them to it). A word joined by a hyphen to
+                    # the next word ("multi-token-prediction") is a
+                    # compound part, not the count — "token" there is
+                    # not a token count.
+                    _rel = re.match(
+                        r",\s*which\s+counts?\s+(?:the\s+)?",
+                        sentence[end + 1:end + 61], re.I)
+                    if _rel:
+                        _tail_text = sentence[end + 1 + _rel.end():end + 61]
+                        for _tm in re.finditer(r"[A-Za-z]+", _tail_text):
+                            if _tail_text[_tm.end():_tm.end() + 1] == "-":
+                                continue
+                            if _tm.group(0).lower() in _GENERIC_MAGNITUDE_COUNT_NOUNS:
+                                _mint = True
+                                _magnitude_noun = _tm.group(0).lower()
+                                break
+                            if _tm.start() > 30:
+                                break
+                if not _mint and prev_sentence:
+                    # RC11 (run-30 gap A1): the previous sentence is
+                    # the list item's label ("- Parameters — 560
+                    # billion total, ...") and this sentence continues
+                    # the same item (it starts no new list item) — the
+                    # label names the count for magnitude numbers in
+                    # the continuation ("572B, which counts the
+                    # multi-token-prediction head" is a parameter
+                    # count; the sidebar's 572B vs the card's 560B).
+                    if not re.match(r"\s*[-•*]\s", sentence):
+                        _lm = re.match(
+                            r"\s*[-•*]?\s*([A-Za-z]+)\s*[—:\-]\s", prev_sentence)
+                        if _lm and _lm.group(1).lower() in _GENERIC_MAGNITUDE_COUNT_NOUNS:
+                            _mint = True
+                            _magnitude_noun = _lm.group(1).lower()
+                if _mint:
                     value *= {"B": 1e9, "M": 1e6, "K": 1e3, "T": 1e12}[after]
                     end += 1
                 else:
@@ -3377,6 +3894,12 @@ def _generic_numbers_in(sentence: str) -> List[Dict]:
         numbers.append({
             "start": start, "end": end, "value": value,
             "raw": sentence[start:end].strip(), "unit": unit, "currency": currency,
+            # RC11 (run-30 gap A1): the count noun the magnitude
+            # letter's rule found ("parameters" for "572B, which
+            # counts ... parameters") — the caller uses it as the
+            # family, so the number is not re-keyed by a nearer cue
+            # ("multi-token" would make it a tokens claim).
+            "magnitude_noun": _magnitude_noun,
         })
     for m in _GENERIC_NUMBER_WORD_RE.finditer(sentence):
         value = _generic_number_word_value(m.group(1))
@@ -3426,6 +3949,10 @@ _GENERIC_SUBJECT_STOPLIST = {
     "cl", "cl-bench", "aa", "swe", "swe-bench", "math", "aime", "gsm8k",
     "mb", "kb", "gb", "tb", "coverage", "primary", "secondary",
     "tertiary", "benchmark", "score", "index", "lab",
+    # RC11 (run-28 gap 2): BFCL/FCL is a benchmark, not a subject —
+    # without it the primary's "FCL v4 (73.28%)" mints subject "fcl"
+    # and the rival's "73.12% for DeepSeek" mints subject "bfcl".
+    "bfcl", "fcl",
 }
 
 
@@ -3760,6 +4287,19 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             _known = {fam for _, fam in _GENERIC_METRIC_CUES} | _GENERIC_COUNT_NOUN_FAMILIES
             if _noun not in _known and _noun.rstrip("s") not in _known:
                 return _noun
+    # RC11 (run-30 gap 3): the same count, stated in digits behind a
+    # "model" qualifier — "ranked fifth among the 23 model
+    # configurations evaluated" is a count of configurations, not a
+    # score of 23.0. Digits only fire here (never a bare plural
+    # verb: "31.4% matches" stays out), and only for a short list of
+    # count nouns after "model".
+    if _after_noun and _after_noun.group(1).lower() == "model":
+        _second = re.match(r"\s+([A-Za-z]+)",
+                           sentence[num["end"] + _after_noun.end():num["end"] + 40])
+        if _second and _second.group(1).lower() in (
+                "configurations", "variants", "systems", "models",
+                "versions", "devices", "units"):
+            return _second.group(1).lower()
     # v1.8.9 (run-20 gap 8): a relative cost-per-unit delta ("32%
     # lower cost per task", "36%+ less per task", "25% cheaper per
     # token") keys on metric=cost regardless of other cues in the
@@ -4156,6 +4696,12 @@ def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
                 if p.lower() == hit.lower():
                     canonical = p
                     break
+            # RC11 (run-28 gap 2): FCL is BFCL's short name — the same
+            # canonicalization _generic_benchmark_phrase applies, so
+            # the primary's "FCL v4: 73.28" keys as bench=bfcl, not
+            # bench=fcl, and meets the other docs' BFCL claims.
+            if canonical == "FCL":
+                canonical = "BFCL"
             spans.append((m.start(), m.end(), canonical or hit))
         # Position order: the attachment scan below breaks at 40 chars.
         return sorted(spans)
@@ -4166,6 +4712,16 @@ def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
     # 2.0" never reads Terminal-Bench as the 76.2's benchmark
     # (v1.8.8 r2 pinned rule).
     after = sentence[num_start:num_start + 60].split(";")[0]
+    # RC11 (run-28 gap 2): the attachment must not cross into the
+    # next list item — "31.67 on HMMT ..., and 28.03 on GraphWalks"
+    # attached GraphWalks to 31.67, whose own phrase says HMMT.
+    # A comma/semicolon/"and" followed by a number ends this
+    # number's phrase. A digit that is not a list item ("n=100")
+    # does not end it, so "(n=100) on Terminal-Bench" still
+    # attaches.
+    _list_m = re.search(r"(?:,|;|\band\b)\s*[$£€]?\d", after)
+    if _list_m:
+        after = after[:_list_m.start()]
     # (1a) A number inside a parenthetical must not attach to a
     # benchmark named after the closing paren — the name belongs to
     # the next pair, not to this number. "SWE-2.1 roughly doubles
@@ -4810,7 +5366,7 @@ def extract_generic_quantitative_claims(
     claims: List[Dict] = []
     _sent_pair_tiers: Dict[int, Dict[int, str]] = {}  # per-sentence pricing-pair tiers (v1.8.9 gap 2c)
     for si, sentence in enumerate(sentences):
-        numbers = _generic_numbers_in(sentence)
+        numbers = _generic_numbers_in(sentence, sentences[si - 1] if si > 0 else "")
         prev_subject: Tuple[str, str] = ("", "")
         prev_num: Optional[Dict] = None
         for num in numbers:
@@ -4834,7 +5390,13 @@ def extract_generic_quantitative_claims(
                 # A duration under a completion verb ("took 30 hours").
                 family = "duration"
             else:
-                family = _generic_metric(sentences, si, num, numbers)
+                # RC11 (run-30 gap A1): when the magnitude-letter rule
+                # named the count ("572B, which counts ... parameters"),
+                # that noun IS the family — the cue scan would re-key
+                # it by a nearer word ("multi-token" -> tokens) and
+                # the figure would never meet the 560B parameters
+                # claims.
+                family = num.get("magnitude_noun") or _generic_metric(sentences, si, num, numbers)
             line_bench = ""
             if not family:
                 # v1.8.7 list rule: a number preceded by a model token
@@ -5227,9 +5789,22 @@ def extract_generic_quantitative_claims(
                 after_num = sentence[num["end"]:num["end"] + 12]
                 if re.match(r"\s*plan\b", after_num, re.I):
                     plan_marker = "plan"
+            # RC11 (run-27 gap 1): a latency kind marker — chassis
+            # control latency (78%) and whole-vehicle latency (54%
+            # vs 50%) are different measurements and must not pool.
+            # "whole-vehicle", "overall vehicle" and "average
+            # vehicle" are the same kind.
+            lat_marker = ""
+            if family == "latency":
+                _clause = sentence[max(0, num["start"] - 60):num["end"] + 40]
+                if re.search(r"\bchassis\b", _clause, re.I):
+                    lat_marker = "lat=chassis"
+                elif re.search(r"\b(?:whole-vehicle|whole vehicle|overall vehicle|average vehicle|vehicle control)\b",
+                               _clause, re.I):
+                    lat_marker = "lat=vehicle"
             ctx_parts = ([f"bench={bench_slug}"] if bench_slug else []) + \
                 ([f"effort={effort}"] if effort else []) + \
-                [p for p in (ctx_key, rel_marker, plan_marker) if p]
+                [p for p in (ctx_key, rel_marker, plan_marker, lat_marker) if p]
             ctx_key = ";".join(ctx_parts)
             denom_key = ""
             if family == "cost" and denominator:
@@ -5984,13 +6559,22 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
     dropped_market_claims: List[Dict] = []
     for doc_idx, doc in enumerate(analyzed_docs):
         dropped: List[Dict] = []
-        base_claims = extract_numeric_claims(doc.get("text", ""), dropped_out=dropped)
-        # Generic quantitative fallback (v1.8.6, P2): numbers that carry
-        # a metric cue in ordinary sentences — benchmark scores, counts,
-        # percentages, costs — deduped against the mapped extraction
-        # above by (sentence, value), so nothing is double-counted.
-        base_claims += extract_generic_quantitative_claims(
-            doc.get("text", ""), _doc_name(doc_idx), base_claims)
+        if doc.get("claims") is not None:
+            # RC11 (run-27 gap A5): pre-extracted claims (chunked
+            # compare in app.py) — used as-is, so an over-long
+            # document can be compared in chunks instead of rejected
+            # at the cap. The dropped-market audit is not carried
+            # through this path (accepted limitation: the per-chunk
+            # drops are not re-reported here).
+            base_claims = list(doc["claims"])
+        else:
+            base_claims = extract_numeric_claims(doc.get("text", ""), dropped_out=dropped)
+            # Generic quantitative fallback (v1.8.6, P2): numbers that carry
+            # a metric cue in ordinary sentences — benchmark scores, counts,
+            # percentages, costs — deduped against the mapped extraction
+            # above by (sentence, value), so nothing is double-counted.
+            base_claims += extract_generic_quantitative_claims(
+                doc.get("text", ""), _doc_name(doc_idx), base_claims)
         doc_claims.append(base_claims)
         for entry in dropped:
             dropped_market_claims.append({**entry, "source": _doc_name(doc_idx)})
@@ -6189,20 +6773,23 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 # Unify the subject too: the merged identity takes the
                 # stated subject from either side (the bench-less side
                 # may state it while the benched group does not, and
-                # vice versa). The merged key carries that subject, so
-                # the later (variant, subject) partition does not split
-                # the group again.
+                # vice versa).
                 merged_subject = e["claim"].get("subject", "") or \
                     entity_map[target][0]["claim"].get("subject", "")
-                tparts = target.split("|")
-                merged_key = "|".join(tparts[:5] + [merged_subject or "unstated"])
-                if merged_key != target:
-                    for ge in entity_map[target]:
-                        ge["claim"] = {**ge["claim"], "entity_key": merged_key,
-                                       "subject": merged_subject}
-                    entity_map[merged_key] = entity_map.pop(target)
-                    renamed[matches[0]] = merged_key
-                    target = merged_key
+                # RC11 (run-28 gap 2): do NOT rename the whole target
+                # group to the merged subject. The target group may
+                # hold other figures that share the key but not the
+                # subject — the 37B model's 38.20, Qwen's 48.30 and
+                # the Vals leaderboard's 71.54 all sit under the
+                # unstated Terminal-Bench key, and renaming them all
+                # to gigachat-3-5 (because one bench-less 30.30
+                # matched by value) manufactures a 38.20-vs-30.30
+                # conflict. The attaching entry joins the target
+                # group under the target's own key instead; the
+                # value-set logic still aligns the shared figure.
+                # (The old rename's rationale — the later partition
+                # splitting on subject — does not apply to generic
+                # keys, whose partition is (variant, rel_direction).)
                 e["claim"] = {**e["claim"], "entity_key": target,
                               "entity_label": target_label,
                               "subject": merged_subject,
@@ -6431,7 +7018,17 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
             if key in _BENCHMARK_KEYS:
                 v = c.get("variant", "") if split_variant else ""
                 ep = c.get("endpoint", "") if split_endpoint else ""
-                return (v, c.get("subject", ""), ep)
+                # RC11 (run-28 gap 2): the mode partitions a benchmark
+                # unconditionally — Reasoning and Instant are different
+                # measurements (like pricing effort), so an Instant
+                # figure never shares a partition with a Reasoning one.
+                return (v, c.get("subject", ""), ep, c.get("mode", ""))
+            if key == "context-window":
+                # RC11 (run-30 gap A1): two models' windows are
+                # different figures — GigaChat 3.5's 262,144 must never
+                # pool with GigaChat 4's 1,048,576 — so the subject
+                # partitions the key, as for benchmarks.
+                return (c.get("variant", ""), c.get("subject", ""), "", c.get("mode", ""))
             if key.startswith("pricing"):
                 return (c.get("era", ""), c.get("subject", ""), c.get("effort", ""))
             if key.startswith("generic|"):
@@ -6444,7 +7041,7 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 # groups stay one partition and compare as before.
                 return (c.get("variant", ""), c.get("rel_direction", ""), "")
             return (c.get("variant", ""), "", "")
-        partitions: Dict[Tuple[str, str, str], List[Dict]] = {}
+        partitions: Dict[Tuple[str, ...], List[Dict]] = {}
         for e in entries:
             partitions.setdefault(_part_key(e), []).append(e)
         if split_variant:
@@ -6504,8 +7101,8 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                         "figure can be checked where it was written."
                     ),
                 })
-            for (variant, _subject, _effort), part in partitions.items():
-                grouped.append((key, part, variant if split_variant else group_variant))
+            for pk, part in partitions.items():
+                grouped.append((key, part, pk[0] if split_variant else group_variant))
         else:
             grouped.append((key, entries, group_variant))
 
