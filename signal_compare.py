@@ -558,6 +558,73 @@ def _parse_table_rows(text: str) -> List[Dict]:
                 "variant":        variant,
                 "line":           stripped,
             })
+    # Grid pass (RC11 contract fix, R28-07): a "Columns: A, B, ..."
+    # header names the columns of the grid rows that follow —
+    # "Label: v1, v2, ..." — so every cell mints with its column
+    # model's identity, through the mapped pass and the generic
+    # table-row pass below. "no score" and "X / Y" cells mint
+    # nothing, and a cell that is not a single number is skipped
+    # (never guessed). A row whose cell count differs from the
+    # header's is skipped whole. The header expires after 60 lines
+    # or at a heading; "Same column order." re-activates it for
+    # the next table. A "Columns:" line is a header line, never a
+    # data row.
+    _grid_cols: List[str] = []
+    _grid_seen = -100
+    for _gi, _gline in enumerate(lines):
+        _gstrip = _gline.strip()
+        _hm = re.search(r"\bColumns?\s*:\s*(.+)$", _gstrip)
+        if _hm:
+            _parts = [p.strip(" .") for p in _hm.group(1).split(",")]
+            if len(_parts) >= 2:
+                _grid_cols = _parts
+                _grid_seen = _gi
+            continue
+        if not _grid_cols:
+            continue
+        if _gi - _grid_seen > 60 or _gstrip.startswith("#"):
+            _grid_cols = []
+            continue
+        if re.search(r"same column order", _gstrip, re.I):
+            _grid_seen = _gi
+            continue
+        _rm = re.match(r"^\s*[-*]?\s*([A-Za-z][^:\n]{1,80}?):\s+(.+)$", _gline)
+        if not _rm:
+            continue
+        _glabel = _rm.group(1).strip()
+        _cells = [c.strip() for c in _rm.group(2).split(",")]
+        if len(_cells) != len(_grid_cols):
+            continue
+        _gmapped = _normalize_entity_key(_glabel)
+        _gkey = _gmapped[0] if _gmapped else ""
+        _gname = _table_benchmark_name(_glabel)
+        if not _gkey and not _gname:
+            continue
+        _gversion = _benchmark_version(_gkey, _glabel) if _gkey else ""
+        _gvariant = _benchmark_variant(_gkey, _glabel) if _gkey else ""
+        for _gdisplay, _gcell in zip(_grid_cols, _cells):
+            _gcell = _gcell.rstrip(".")
+            if not _gcell or _gcell.lower() == "no score":
+                continue
+            if "/" in _gcell:
+                continue
+            if not re.fullmatch(r"\d[\d,]*\.?\d*\s*%?", _gcell):
+                continue
+            try:
+                _gval = float(_gcell.rstrip("%").replace(",", "").strip())
+            except ValueError:
+                continue
+            entries.append({
+                "benchmark_key":  _gkey,
+                "benchmark_name": _gname,
+                "model_slug":     _model_slug(_gdisplay),
+                "model_display":  _gdisplay,
+                "value":          _gval,
+                "raw":            _gcell,
+                "version":        _gversion,
+                "variant":        _gvariant,
+                "line":           _gstrip,
+            })
     return entries
 
 
@@ -2167,7 +2234,8 @@ def extract_numeric_claims(
              version: str = "", shot_count: Optional[int] = None, variant: str = "",
              subject: str = "", era: str = "", effort: str = "",
              denominator: str = "", endpoint: str = "", qualifier: str = "",
-             mode: str = "", numeric_value: Optional[float] = None) -> None:
+             mode: str = "", facet: str = "",
+             numeric_value: Optional[float] = None) -> None:
         # RC11 (run-28 gap 2): numeric_value overrides _parse_value
         # when the raw surface does not parse ("1M" -> 1,000,000 for
         # the context-window pass) — the raw surface is kept as
@@ -2210,7 +2278,12 @@ def extract_numeric_claims(
         # vs Instant mode are DIFFERENT measurements too — the dedup
         # key carries the mode, so 73.28 (Reasoning) and 63.62
         # (Instant) never collapse into one claim.
-        dedup   = (key, numeric, variant, subject, era, effort, endpoint, qualifier, mode)
+        # RC11 contract fix (R30-01): the same context-window key
+        # and value in different facets are DIFFERENT assertions —
+        # a stated supported maximum and a shipped configuration
+        # are related properties, not one claim restated — so the
+        # dedup key carries the facet too.
+        dedup   = (key, numeric, variant, subject, era, effort, endpoint, qualifier, mode, facet)
         if dedup in seen:
             idx = seen[dedup]
             if claims[idx].get("shot_count") is None and shot_count is not None:
@@ -2238,6 +2311,7 @@ def extract_numeric_claims(
             "endpoint":      endpoint,
             "qualifier":     qualifier,
             "mode":          mode,
+            "facet":         facet,
             "context":       context[:120],
         })
 
@@ -2899,12 +2973,36 @@ def extract_numeric_claims(
     # Mapped benchmarks mint mapped claims (subject = the model);
     # unmapped benchmarks are handled by the generic fallback's
     # table-row pass in extract_generic_quantitative_claims.
+    # RC11 contract fix (R28-07): a grid row's first cell is also
+    # minted by Pass 1 with subject "" (no model token sits before
+    # the number in the line). The grid entry knows the column
+    # model — upgrade that claim's subject instead of minting a
+    # second claim for the same figure, mirroring the generic
+    # table-row pass's upgrade scan. An already-upgraded claim is
+    # skipped, so a value repeated for two models mints fresh for
+    # the second (RC10b item 7).
+    _upgraded_mapped_ids = set()
     for row in _parse_table_rows(text):
         if not row["benchmark_key"]:
             continue
         key = row["benchmark_key"]
         label = _normalize_entity_key(row["benchmark_name"])
         display = label[1] if label else row["benchmark_name"]
+        _upgraded = False
+        for _c in claims:
+            if id(_c) in _upgraded_mapped_ids:
+                continue
+            if (_c["entity_key"] == key
+                    and _c["numeric_value"] == float(row["value"])
+                    and not _c.get("subject")
+                    and _c.get("context")
+                    and _c["context"] in row["line"]):
+                _c["subject"] = row["model_slug"]
+                _upgraded_mapped_ids.add(id(_c))
+                _upgraded = True
+                break
+        if _upgraded:
+            continue
         _add(key, display, row["raw"], row["line"][:120],
              version=row["version"], variant=row["variant"],
              subject=row["model_slug"],
@@ -2915,12 +3013,17 @@ def extract_numeric_claims(
     # _CONTEXT_WINDOW_RES above. The subject is the model token (or
     # smaller-variant designation) in the line; a line with no model
     # token mints subject "" — the primary's 1M and OrcaRouter's
-    # 262,144 then meet in one partition and conflict, while a
-    # GigaChat 3.5 vs GigaChat 4 row is skipped by the vs rule and
-    # never pools. The raw surface ("1M", "262,144") is kept as
-    # raw_value with the normalized count passed as numeric_value,
-    # so the generic pass's (sentence, value) dedup still sees the
-    # original text and never double-mints the figure as tokens.
+    # 262,144 then meet in one partition. They do NOT conflict:
+    # each claim carries its facet (RC11 contract fix, R30-01) —
+    # "configured" for the shipped max_position_embeddings,
+    # "supported_max" for the stated maximum — and the comparator
+    # diverts a mixed-facet group to clarification as related
+    # properties. A GigaChat 3.5 vs GigaChat 4 row is skipped by
+    # the vs rule and never pools. The raw surface ("1M",
+    # "262,144") is kept as raw_value with the normalized count
+    # passed as numeric_value, so the generic pass's (sentence,
+    # value) dedup still sees the original text and never
+    # double-mints the figure as tokens.
     _cw_pos = 0
     for _cw_idx, _cw_line in enumerate(text.split("\n")):
         _cw_start = _cw_pos
@@ -2963,7 +3066,9 @@ def extract_numeric_claims(
                         _cw_subj = _model_slug(_cw_best)
                 _add("context-window", "Context window", _cw_m.group(1),
                      _cw_line[:120], unit_override="tokens",
-                     subject=_cw_subj, numeric_value=_cw_val)
+                     subject=_cw_subj, numeric_value=_cw_val,
+                     facet=("configured" if _cw_rx is _CONTEXT_WINDOW_RES[0]
+                            else "supported_max"))
 
     if dropped_out is not None:
         dropped_out.extend(dropped)
@@ -5294,6 +5399,46 @@ def _generic_first_cue_family(sentence: str) -> str:
     return best[1] if best else ""
 
 
+_BOTH_MODELS_RE = re.compile(
+    r"\b[Bb]oth models (?:scored|posted|achieved|earned|got|reached|managed)\b", re.I)
+
+
+def _split_both_models_claims(claims: List[Dict], text: str) -> List[Dict]:
+    """Anaphora split (RC11 contract fix, R29-01 / Arch Decision 2B):
+    one numeric occurrence can support multiple claims. A
+    subject-'' claim whose span reads "Both models scored X"
+    splits into two claims — one per model named before the
+    sentence in the same paragraph — when exactly two distinct
+    model slugs precede it. Any other shape (no antecedents, one,
+    three or more) leaves the claim untouched: the split never
+    guesses."""
+    out: List[Dict] = []
+    for c in claims:
+        span = c.get("span", "") or ""
+        if c.get("subject", "") or not _BOTH_MODELS_RE.search(span):
+            out.append(c)
+            continue
+        idx = text.find(span[:60]) if span else -1
+        if idx < 0:
+            out.append(c)
+            continue
+        before = text[:idx]
+        para = before.rsplit("\n\n", 1)[-1][-2000:]
+        slugs: Dict[str, str] = {}
+        for m in _MODEL_TOKEN_RE.finditer(para):
+            slugs.setdefault(_model_slug(m.group(0)), m.group(0))
+        if len(slugs) != 2:
+            out.append(c)
+            continue
+        for slug, disp in slugs.items():
+            dup = dict(c)
+            dup["subject"] = slug
+            dup["subject_display"] = disp
+            dup["entity_key"] = dup["entity_key"].replace("||unstated", f"||{slug}")
+            out.append(dup)
+    return out
+
+
 def extract_generic_quantitative_claims(
     text: str,
     source_name: str = "",
@@ -6010,7 +6155,9 @@ def extract_generic_quantitative_claims(
         # extraction yielded only Muse's 73.4. Registering the mint
         # makes the second entry mint its own claim instead.
         _upgraded_claim_ids.add(id(claims[-1]))
-    return claims
+    # Anaphora split (RC11 contract fix, R29-01): "Both models
+    # scored 76.4" is two claims, one per antecedent model.
+    return _split_both_models_claims(claims, text)
 
 
 def _generic_unique_entry(key: str, label: str, doc_name: str, claim: Dict,
@@ -7810,6 +7957,39 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 })
                 continue
 
+        # Related properties (RC11 contract fix, R30-01): a
+        # context-window group whose claims span the configured
+        # facet (the shipped max_position_embeddings) and the
+        # supported_max facet (the stated maximum) is not a
+        # conflict — the two facets describe different properties
+        # of the same window. Divert to clarification with the
+        # relation named, so the group never reaches conflicts or
+        # alignment. Same-facet groups are untouched and still
+        # conflict when they disagree.
+        if is_conflict and key == "context-window":
+            _facets = {e["claim"].get("facet", "") for e in entries}
+            if "configured" in _facets and "supported_max" in _facets:
+                _sup = [e["claim"]["numeric_value"] for e in entries
+                        if e["claim"].get("facet") == "supported_max"]
+                _cfg = [e["claim"]["numeric_value"] for e in entries
+                        if e["claim"].get("facet") == "configured"]
+                needs_source_clarification.append({
+                    "entity_key":   key,
+                    "entity_label": label,
+                    "relation":     "related_properties",
+                    "spread":       round(spread, 5),
+                    "variant":      variant,
+                    "missing":      [],
+                    "values":       _identity_values(entries),
+                    "note": (
+                        "Context window values describe different properties: "
+                        f"the supported maximum is {_sup[0]:,.0f} tokens and the "
+                        "shipped configuration sets max_position_embeddings to "
+                        f"{_cfg[0]:,.0f}. They are not contradictory claims."
+                    ),
+                })
+                continue
+
         # Generic-claim attribution (v1.8.6, P2): the orgs the compared
         # sentences actually name as asserters. When every asserter
         # names one org, the figure is repeated across sources, not
@@ -7957,6 +8137,19 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                     ),
                 })
                 continue
+
+        # Rounding facet (RC11 contract fix, R29-01): values that
+        # differ but round to the same integer are a rounding
+        # artifact, not a genuine disagreement — name it on the
+        # entry so a reader sees it. Values under 20 are excluded:
+        # below 20 a sub-integer spread can be a real gap (a 7.5
+        # vs 7.9 benchmark score), not rounding noise.
+        if (len(set(values)) > 1 and min(values) >= 20
+                and len({round(v) for v in values}) == 1):
+            entry["rounding_note"] = (
+                f"Values differ ({min(values):g} vs {max(values):g}) but both round to "
+                f"{round(max(values))}; likely a rounding artifact, not a genuine conflict."
+            )
 
         if is_conflict:
             # v1.8.7: the "different trading sessions" note belongs to

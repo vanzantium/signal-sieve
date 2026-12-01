@@ -384,9 +384,14 @@ class TestHeadlinesNeverSignals(unittest.TestCase):
 
     def test_columns_header_line_not_a_key_signal(self):
         # run-28 primary: "Columns: GigaChat 4 708B, ..." is a table
-        # header line, not a signal.
+        # header line, not a signal. The header here is the REAL
+        # 7-column one from the frozen feed — the old 2-header
+        # fixture tested an invented shape (R28-07: the real feed
+        # names all 7 columns).
         text = (
-            "Columns: GigaChat 4 708B, GigaChat 4 37B\n\n" + TABLE_HEAVY_TEXT
+            "Reasoning results (Table 7, code and general). Columns: GigaChat 4 708B, "
+            "GigaChat 3.5 Ultra 432B, DeepSeek V4 Flash 0731, GLM-5.3, DeepSeek 4.1 1017, "
+            "Qwen 3.5 397B, Mistral 4 Large.\n\n" + TABLE_HEAVY_TEXT
         )
         r = analyze(text, source_type="secondary",
                     source_name="Sber GigaChat team",

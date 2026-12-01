@@ -98,16 +98,36 @@ class BFCLAndMode(unittest.TestCase):
 
 
 class ContextWindow(unittest.TestCase):
-    def test_1m_vs_262144_conflicts(self):
-        # Run 30: the model card's 1M vs the config's 262,144.
+    def test_1m_vs_262144_related_properties(self):
+        # Run 30 / R30-01: the model card's 1M vs the config's
+        # 262,144 are RELATED PROPERTIES, not a conflict — 1M is
+        # the stated/supported maximum, 262,144 is the shipped
+        # max_position_embeddings. The old test asserted exactly
+        # the conflict Arch rejected (Swordthumb F1; Arch ruling
+        # §1) — it is inverted here, red-before-green.
         card = "| Context window | 1M tokens |\n| Transformer layers | 63 |"
         router = ("The introduction promises a one-million-token context window. "
                   "The configuration file that ships with the weights sets "
                   "max_position_embeddings to 262,144.")
         res = compare_documents(_docs(card, router))
+        self.assertFalse([c for c in res["conflicts"] if c["entity_key"] == "context-window"])
+        clar = [c for c in res["needs_source_clarification"]
+                if c["entity_key"] == "context-window"]
+        self.assertEqual(len(clar), 1)
+        self.assertEqual(clar[0].get("relation"), "related_properties")
+        self.assertIn("supported maximum", clar[0]["note"])
+        self.assertIn("shipped configuration", clar[0]["note"])
+
+    def test_same_facet_context_windows_still_conflict(self):
+        # Two STATED windows that disagree are a genuine conflict —
+        # the related-properties diversion fires only when the
+        # facets differ (configured vs stated).
+        doc1 = "| Context window | 1M tokens |"
+        doc2 = "| Context window | 2M tokens |"
+        res = compare_documents(_docs(doc1, doc2))
         cw = [c for c in res["conflicts"] if c["entity_key"] == "context-window"]
         self.assertEqual(len(cw), 1)
-        self.assertEqual(sorted(v["value"] for v in cw[0]["values"]), [262144.0, 1000000.0])
+        self.assertEqual(sorted(v["value"] for v in cw[0]["values"]), [1000000.0, 2000000.0])
 
     def test_vs_pair_is_skipped(self):
         # Run 28, Table 1: "Maximum context length 262,144 vs
@@ -249,6 +269,131 @@ class CrossDocKeys(unittest.TestCase):
               if "decision-index" in a["entity_key"]
               and 76.4 in [v["value"] for v in a["values"]]]
         self.assertEqual(len(di), 1)
+
+
+class BothModelsAnaphora(unittest.TestCase):
+    def test_both_models_scored_mints_two_claims(self):
+        # Run 29 / R29-01 (Arch Decision 2B): one occurrence
+        # ("Both models scored 76.4") supports TWO claims, one
+        # per model named before it.
+        doc = ("Liquid AI d1.3-ultra and Baseten Bison 31B top the Decision Index. "
+               "Both models scored 76.4 on the Decision Index.")
+        claims = _all_claims(doc)
+        di = [c for c in claims
+              if "decision-index" in c["entity_key"]
+              and c["numeric_value"] == 76.4]
+        self.assertEqual(len(di), 2)
+        self.assertEqual({c["subject"] for c in di}, {"d1-3-ultra", "bison-31b"})
+
+    def test_both_models_without_two_antecedents_stays_unstated(self):
+        # No two named antecedents: the claim still mints once,
+        # unstated — the split never guesses.
+        claims = _all_claims("Both models scored 76.4 on the Decision Index.")
+        di = [c for c in claims
+              if "decision-index" in c["entity_key"]
+              and c["numeric_value"] == 76.4]
+        self.assertEqual(len(di), 1)
+        self.assertEqual(di[0]["subject"], "")
+
+    def test_both_models_real_briefing_shape_splits_subjects(self):
+        # The REAL Crypto Briefing sentence (R29-01) puts the
+        # benchmark in the previous sentence — "Both models scored
+        # 76.4." on its own. The split still fires: two claims,
+        # one per antecedent model. The benchmark does NOT carry
+        # across sentences (sentence-scoped resolution), so these
+        # claims are bench-less — pinned here so that limitation
+        # stays visible instead of silently changing.
+        doc = ("Liquid AI has released d1.3-ultra, which ties Bison 31B for first place "
+               "on the Artificial Analysis Decision Index v2.1. Both models scored 76.4.")
+        claims = _all_claims(doc)
+        both = [c for c in claims if c["numeric_value"] == 76.4
+                and c.get("span", "") == "Both models scored 76.4."]
+        self.assertEqual(len(both), 2)
+        self.assertEqual({c["subject"] for c in both}, {"d1-3-ultra", "bison-31b"})
+
+    def test_bison_76_vs_75_rounding_facet(self):
+        # R29-01: Crypto Briefing's "both scored 76.4" (Bison's
+        # 76.4) against Chain's 75.9 — no conflict, and the
+        # alignment carries the rounding facet: both display 76.
+        briefing = ("Liquid AI d1.3-ultra and Baseten Bison 31B top the Decision Index. "
+                    "Both models scored 76.4 on the Decision Index.")
+        chain = "Bison 31B scores 75.9 on the Decision Index."
+        res = compare_documents(_docs(briefing, chain))
+        self.assertFalse([c for c in res["conflicts"]
+                          if "decision" in c["entity_key"].lower()])
+        bison = [a for a in res["alignment"]
+                 if "decision-index" in a["entity_key"]
+                 and {v["value"] for v in a["values"]} == {75.9, 76.4}]
+        self.assertEqual(len(bison), 1)
+        self.assertIn("76", bison[0].get("rounding_note", ""))
+
+
+class TestGridMinting(unittest.TestCase):
+    # Real R28 feed text (frozen 2026-11-27 primary-tech-report.txt):
+    # Table 7's header names 7 columns; each row carries 7 values.
+    # R28-07: the cells ARE attributable from the frozen text.
+    HEADER = ("Reasoning results (Table 7, code and general). Columns: GigaChat 4 708B, "
+              "GigaChat 3.5 Ultra 432B, DeepSeek V4 Flash 0731, GLM-5.3, DeepSeek 4.1 1017, "
+              "Qwen 3.5 397B, Mistral 4 Large.")
+    TABLE_7 = (
+        "LiveCodeBench v6: 88.82, 85.40, 90.00, 82.67, 90.14, 86.64, 84.64.\n"
+        "SWE-bench Verified (7-hour timeout): 80.89, 64.70, 81.80, 86.67, 79.40, 73.00, 79.60.\n"
+        "SWE-bench Multilingual (7-hour timeout): 77.00, no score, 73.00, 80.33, 79.33, 66.33, 81.67.\n"
+        "DeepSWE (7-hour timeout): 35.40, no score, 53.10, 67.26, 74.34, 3.54, 61.95.\n"
+        "Terminal-Bench 2.0 (7-hour timeout): 71.26, 30.30, 55.01, 71.67, 61.80, 56.18, 77.78.\n"
+    )
+    TABLE_8 = (
+        "Reasoning results (Table 8, STEM and agentic). Same column order.\n"
+        "GPQA Diamond: 82.83, 82.30, 91.00, 90.40, 90.91, 85.35, 87.37.\n"
+        "FCL v4: 73.28, 58.59, 73.12, 68.29, 72.18, 69.10, 70.68.\n"
+    )
+
+    def _claims(self):
+        return _all_claims(self.HEADER + "\n" + self.TABLE_7 + "\n" + self.TABLE_8)
+
+    def test_mapped_cells_mint_with_column_subject(self):
+        # FCL v4 (mapped: bfcl) and SWE-bench Verified (mapped:
+        # swe-bench) mint with their column model's subject.
+        claims = self._claims()
+        fcl = [c for c in claims if c["entity_key"] == "bfcl"
+               and c["numeric_value"] == 73.28]
+        self.assertEqual([(c["subject"]) for c in fcl], ["gigachat-4-708b"])
+        swe = [c for c in claims if c["entity_key"] == "swe-bench"
+               and c["numeric_value"] == 80.89]
+        self.assertEqual([(c["subject"]) for c in swe], ["gigachat-4-708b"])
+        second = [c for c in claims if c["entity_key"] == "swe-bench"
+                  and c["numeric_value"] == 64.70]
+        self.assertEqual([(c["subject"]) for c in second],
+                         ["gigachat-3-5-ultra-432b"])
+        third = [c for c in claims if c["entity_key"] == "bfcl"
+                 and c["numeric_value"] == 73.12]
+        self.assertEqual([(c["subject"]) for c in third],
+                         ["deepseek-v4-flash-0731"])
+        last = [c for c in claims if c["entity_key"] == "bfcl"
+                and c["numeric_value"] == 70.68]
+        self.assertEqual([(c["subject"]) for c in last], ["mistral-4-large"])
+
+    def test_unmapped_cells_mint_with_column_subject(self):
+        # DeepSWE and LiveCodeBench are unmapped: they mint as
+        # generic bench claims, still with the column subject.
+        claims = self._claims()
+        ds = [c for c in claims if "bench=deepswe" in c["entity_key"]
+              and c["numeric_value"] == 35.40]
+        self.assertEqual([(c["subject"]) for c in ds], ["gigachat-4-708b"])
+        lc = [c for c in claims if "bench=livecodebench" in c["entity_key"]
+              and c["numeric_value"] == 88.82]
+        self.assertEqual([(c["subject"]) for c in lc], ["gigachat-4-708b"])
+
+    def test_no_score_cells_mint_nothing(self):
+        # The Multilingual row's second cell is "no score": the
+        # row yields 6 claims, not 7, and no claim carries the
+        # second column's subject for that row.
+        claims = self._claims()
+        multi = [c for c in claims
+                 if "SWE-bench Multilingual" in (c.get("context", "") or c.get("span", ""))]
+        self.assertEqual(len(multi), 6)
+        self.assertFalse([c for c in multi
+                          if c["subject"] == "gigachat-3-5-ultra-432b"])
 
 
 class ChunkedCompare(unittest.TestCase):
