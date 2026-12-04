@@ -3615,6 +3615,106 @@ def _generic_number_word_value(text: str) -> Optional[int]:
     return None
 
 
+# Not name tokens for the bare-integer version guard in
+# _generic_is_version (RC11 maintenance, Dec 3, 2026; R32 gap 10):
+# function words, months, weekdays, ordinals and quantity words
+# that commonly precede a genuine count ("The 4 models",
+# "December 1", "First 4", "Total 4 models").
+_GENERIC_VERSION_NAME_STOPLIST = frozenset({
+    # articles / determiners / pronouns
+    "The", "A", "An", "This", "That", "These", "Those", "Each", "Every",
+    "All", "No", "Any", "Some", "Both", "Either", "Neither", "It", "Its",
+    "He", "She", "They", "We", "You", "His", "Her", "Their", "Our",
+    "Your", "My", "Who", "What", "Which", "Whose",
+    # prepositions / conjunctions / adverbs
+    "In", "On", "At", "Of", "To", "For", "With", "By", "From", "After",
+    "Before", "During", "Over", "Under", "Per", "Via", "Among", "Between",
+    "Through", "Against", "Without", "Within", "Upon", "Across", "Around",
+    "Behind", "Below", "Beyond", "Into", "Onto", "Toward", "Towards",
+    "Until", "Since", "And", "Or", "But", "If", "When", "While", "As",
+    "Than", "Then", "So", "Yet", "However", "Also", "Just", "Only",
+    "Even", "Still", "Already", "Now", "Today", "Yesterday", "Tomorrow",
+    # copula / auxiliaries
+    "Is", "Was", "Are", "Were", "Be", "Been", "Being", "Has", "Have",
+    "Had", "Do", "Does", "Did", "Will", "Would", "Can", "Could", "May",
+    "Might", "Must", "Shall", "Should",
+    # ordinals
+    "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh",
+    "Eighth", "Ninth", "Tenth", "Last", "Next", "Previous", "Final",
+    # number words
+    "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+    "Nine", "Ten",
+    # months / weekdays
+    "January", "February", "March", "April", "June", "July", "August",
+    "September", "October", "November", "December",
+    "Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept",
+    "Oct", "Nov", "Dec",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    "Sunday", "Mon", "Tue", "Tues", "Wed", "Thu", "Thur", "Thurs",
+    "Fri", "Sat", "Sun",
+    # quantity words that precede a genuine count
+    "Total", "Overall", "Combined", "Average", "Mean", "Median", "Sum",
+    "Count", "Number", "Amount",
+    # numbered-thing nouns (RC11 maintenance, Dec 3, 2026 — the Nov 9
+    # packet regression: "Figure 3" minted a 3.0 claim the suites pin,
+    # and the bare-integer guard ate it). "Noun N" here names the Nth
+    # item — a figure, a step, a task, a track — not a versioned
+    # product, so the number still mints. Document structure, process
+    # and time divisions, categories, and their abbreviations
+    # ("Fig.", "No.", "Vol.", "Ch.", "Sec." — the lookup strips a
+    # trailing dot, so the base form covers the abbreviation).
+    "Figure", "Fig", "Table", "Chart", "Graph", "Diagram", "Plot",
+    "Map", "Image", "Photo", "Clip", "Video", "Track", "Song",
+    "Album", "Section", "Sec", "Chapter", "Ch", "Part", "Pt",
+    "Step", "Phase", "Stage", "Level", "Round", "Trial", "Test",
+    "Run", "Attempt", "Turn", "Pass", "Cycle", "Loop", "Wave",
+    "Item", "Example", "Case", "Edition", "Volume", "Vol", "Issue",
+    "Page", "Line", "Row", "Column", "Note", "Lesson", "Unit",
+    "Module", "Episode", "Scene", "Act", "Appendix", "Exhibit",
+    "Day", "Week", "Year", "Hour", "Minute", "Second", "Session",
+    "Task", "Question", "Problem", "Prompt", "Query", "Sample",
+    "Entry", "Record", "Field", "Slot", "Window", "Bucket", "Group",
+    "Set", "Class", "Kind", "Type", "Form", "Sort", "Eq",
+})
+
+
+# Capitalized reporting/counting verbs that take a numeric object
+# (RC11 maintenance repair, Dec 4, 2026 — the R34 "Lists 80" defect:
+# "27B Card Lists 80 GB GPU Memory" lost a correctly-minted size
+# 80.0 claim because "Lists" looked like a versioned name). A verb
+# is not a product name, so "Lists 4 benchmarks" / "Scores 4 out
+# of 5" still mint. Closed and deliberately narrow: only verbs that
+# plausibly head a numeric object in headline/prose style. A verb
+# outside this list ("Tallies 4 ...") is still eaten — see the
+# residual-risk note on _generic_is_version.
+_GENERIC_VERSION_VERB_STOPLIST = frozenset({
+    "Lists", "List", "Scores", "Score", "Shows", "Show",
+    "Reports", "Report", "Hits", "Hit", "Ranks", "Rank",
+    "Rates", "Rate", "Counts", "Count", "Includes", "Include",
+    "Contains", "Contain", "Covers", "Cover", "Offers", "Offer",
+    "Provides", "Provide", "Features", "Feature", "Uses", "Use",
+    "Runs", "Run", "Tests", "Test", "Measures", "Measure",
+    "Records", "Record", "Reaches", "Reach", "Tops", "Top",
+    "Beats", "Beat", "Gives", "Give", "Adds", "Add",
+    "Claims", "Claim", "States", "State", "Notes", "Note",
+})
+
+
+# Units that can directly follow a bare integer measurement
+# (RC11 maintenance repair, Dec 4, 2026 — the R34 "Lists 80 GB"
+# defect, structural half of the fix). A version number is never
+# followed directly by a physical/data unit, so "80 GB" is a
+# measurement, not a version of whatever precedes it. Deliberately
+# narrow: data units, frequencies, power/voltage, mass/length
+# units, "%", and magnitude words. Single "m" is excluded (too
+# ambiguous); a bare count followed by a plain noun ("4 models",
+# "4 benchmarks") is NOT covered by this rule — that shape is
+# handled by the verb stoplist above.
+_GENERIC_FOLLOWING_UNIT_RE = re.compile(
+    r"\s*(?:GB|MB|KB|TB|PB|EB|GHz|MHz|kHz|Hz|kW|W|V|kg|mg|mm|cm|km|"
+    r"percent|million|billion|thousand)\b", re.I)
+
+
 def _generic_is_version(sentence: str, start: int, end: int) -> bool:
     """True when a matched number is a version token, not a value.
 
@@ -3637,6 +3737,43 @@ def _generic_is_version(sentence: str, start: int, end: int) -> bool:
     # model/benchmark names, so delegate to the model-version check.
     if _is_model_version_number(sentence, start, end):
         return True
+    # RC11 maintenance (Dec 3, 2026; R32 gap 10): a bare integer
+    # directly after a capitalized name token is the name's version,
+    # not a value — "Nemotron 4", "MolmoWeb 2", "Alpamayo 2 Edge".
+    # The closed model-token list cannot know every new family, so
+    # the shape itself decides. Function words (The/A/In/...),
+    # months, weekdays, ordinals and quantity words are not names,
+    # so "The 4 models", "December 1" and "First 4" still mint; a
+    # multiplier ("4 times") is a value, not a version.
+    # Repair (Dec 4, 2026; R34 "Lists 80" defect): two refinements,
+    # both inside this branch only. (1) A capitalized reporting /
+    # counting verb is not a name ("Lists 80 GB", "Lists 4
+    # benchmarks", "Scores 4 out of 5" still mint) — see
+    # _GENERIC_VERSION_VERB_STOPLIST. (2) A bare integer directly
+    # followed by a measurement unit is a measurement, not a
+    # version ("80 GB") — see _GENERIC_FOLLOWING_UNIT_RE. Neither
+    # refinement touches the blocked shapes: "Zorblax 4 scored
+    # ..." follows the integer with a verb, not a unit, and its
+    # preceding token is a name, not a verb; "Quix 2, ..." follows
+    # with a comma. Residual risk, stated honestly: a capitalized
+    # verb outside the closed list ("Tallies 4 benchmarks") is
+    # still eaten, and a versioned name that happens to be a listed
+    # verb word would now mint — both are narrower than the defect
+    # they replace, and the suites pin the known shapes.
+    _raw = sentence[start:end].rstrip(",.")
+    if _raw.isdigit():
+        _mtok = re.search(r"([A-Za-z][A-Za-z0-9._-]*)\s*$", sentence[:start])
+        if _mtok and not re.match(r"\s*(?:times|fold)\b", sentence[end:], re.I):
+            _tok = _mtok.group(1).rstrip("-.")
+            # A trailing dot is an abbreviation mark ("Fig.", "No."),
+            # not part of the name — compare the base form.
+            _tok = _tok.rstrip(".")
+            if (len(_tok) >= 2 and any(ch.isupper() for ch in _tok)
+                    and _tok not in _GENERIC_VERSION_NAME_STOPLIST
+                    and _tok not in _GENERIC_VERSION_VERB_STOPLIST
+                    and not sentence[end:].lstrip().startswith("%")
+                    and not _GENERIC_FOLLOWING_UNIT_RE.match(sentence[end:])):
+                return True
     if re.match(r"\.\d", sentence[end:]):
         return True
     if start >= 2 and sentence[start - 1] == "." and sentence[start - 2].isdigit():
@@ -3677,7 +3814,16 @@ _GENERIC_DURATION_RE = re.compile(
 # A bare size descriptor ("8B model", "560B Medical", "31B answers")
 # is NOT a count — the model size in a name is not 31 billion of
 # anything. "model" (singular) is deliberately absent: "8B model"
-# is one model of size 8B, while "2B models" is a count of models.
+# is one model of size 8B. RC11 maintenance (Dec 3, 2026; R34):
+# "27B dense models" is models OF size 27B, and "a 4B agent" is one
+# agent of size 4B, not 27 billion models or 4 billion agents — but
+# the plurals "models" and "agent"/"agents" stay IN the set: the
+# Dec 4 B2 controls showed the global removal also kills genuine
+# counts ("served 4B agents", "evaluated 2M models"). Size
+# descriptors are suppressed by _generic_is_size_descriptor instead
+# of by removing the nouns. A magnitude letter before a sized
+# object names the size; only a countable unit (tokens,
+# parameters, users, ...) names a count.
 _GENERIC_MAGNITUDE_COUNT_NOUNS = {
     "token", "tokens", "parameter", "parameters", "param", "params",
     "user", "users", "person", "people", "question", "questions",
@@ -3704,6 +3850,38 @@ _GENERIC_MAGNITUDE_COUNT_NOUNS = {
 _GENERIC_MAGNITUDE_MODIFIERS = {
     "total", "active", "activated", "trainable", "sparse", "dense",
 }
+
+
+def _generic_is_size_descriptor(sentence: str, num_start: int, noun: str) -> bool:
+    """True when a magnitude + count-noun phrase names a size, not a
+    count — RC11 maintenance (Dec 4, 2026), narrowing the B2 guard
+    after Arch's positive-count controls.
+
+    Only "agent"/"agents"/"models" are size-ambiguous: a magnitude
+    before any other count noun ("2B parameters", "420M tokens") is
+    always a count. Three constructions name a size:
+
+    - Singular "agent": one item of that size, never a count of
+      billions — "a 4B agent", "the 4B agent", "for a 4B agent".
+      (Singular "model" is not in the count-noun set at all.)
+    - A list of magnitudes before the noun: "Size: 4B, 9B and 27B
+      dense models", "as 4B and 8B models" — the list enumerates
+      sizes. A magnitude list is genuinely ambiguous with a
+      multi-count reading ("served 2B and 4B agents") and is read
+      as sizes; see the B2 controls report.
+    - An explicit size label: "Size: 27B dense models".
+    """
+    if noun not in ("agent", "agents", "models"):
+        return False
+    if noun == "agent":
+        return True
+    before = sentence[:num_start]
+    if re.search(r"(?:\d+\s*[BMKT]\s*(?:,\s*|\s+and\s+))+\s*$", before):
+        return True
+    if re.search(r"\bsize\s*:\s*(?:\d+\s*[BMKT]\s*(?:,\s*|and\s+)?)*$",
+                 before, re.I):
+        return True
+    return False
 
 
 def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
@@ -3935,16 +4113,27 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                 _words = re.findall(r"[A-Za-z]+", sentence[end + 1:end + 41])
                 _mint = False
                 _magnitude_noun = ""
+                # RC11 maintenance (Dec 4, 2026; B2 controls): a
+                # size-descriptor phrase ("a 4B agent", "27B dense
+                # models") names a size, not a count — but the
+                # nouns stay in the set, so a genuine count
+                # ("served 4B agents", "evaluated 2M models")
+                # still mints. A size descriptor must not be
+                # rescued by the fallbacks below either.
+                _size_descriptor = False
                 for _w in _words[:3]:
                     _lw = _w.lower()
                     if _lw in _GENERIC_MAGNITUDE_COUNT_NOUNS:
+                        if _generic_is_size_descriptor(sentence, start, _lw):
+                            _size_descriptor = True
+                            break
                         _mint = True
                         _magnitude_noun = _lw
                         break
                     if _lw in _GENERIC_MAGNITUDE_MODIFIERS or _lw == "per":
                         continue
                     break
-                if not _mint:
+                if not _mint and not _size_descriptor:
                     # RC11 (run-30 gap A1): a relative clause that
                     # attributes the count to the number ("572B, which
                     # counts the multi-token-prediction parameters")
@@ -3972,7 +4161,7 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                                 break
                             if _tm.start() > 30:
                                 break
-                if not _mint and prev_sentence:
+                if not _mint and not _size_descriptor and prev_sentence:
                     # RC11 (run-30 gap A1): the previous sentence is
                     # the list item's label ("- Parameters — 560
                     # billion total, ...") and this sentence continues
@@ -4759,6 +4948,84 @@ def _qualifier_from_window(window: str, sentence: str, num_start: int) -> str:
     return ""
 
 
+def _generic_name_spans(s: str):
+    """Recognized benchmark name spans in a string, position order:
+    CamelCase tokens (org-stoplist filtered) plus phrase-list hits
+    (FCL canonicalized to BFCL, as in _generic_benchmark_phrase)."""
+    spans = []
+    for m in _GENERIC_CAMEL_RE.finditer(s):
+        if m.group(0).lower() in _GENERIC_BENCH_ORG_STOPLIST:
+            continue
+        spans.append((m.start(), m.end(), m.group(0)))
+    for m in _GENERIC_BENCHMARK_PHRASE_RE.finditer(s):
+        hit = m.group(0)
+        canonical = ""
+        for p in _GENERIC_BENCHMARK_PHRASES:
+            if p.lower() == hit.lower():
+                canonical = p
+                break
+        # RC11 (run-28 gap 2): FCL is BFCL's short name — the same
+        # canonicalization _generic_benchmark_phrase applies, so
+        # the primary's "FCL v4: 73.28" keys as bench=bfcl, not
+        # bench=fcl, and meets the other docs' BFCL claims.
+        if canonical == "FCL":
+            canonical = "BFCL"
+        spans.append((m.start(), m.end(), canonical or hit))
+    # Position order: the attachment scan below breaks at 40 chars.
+    return sorted(spans)
+
+
+def _generic_after_clause(sentence: str, num_start: int) -> str:
+    """The bounded text after a number for attachment scans: 60
+    chars, cut at a clause boundary (";"), at a list marker
+    (",|;|and + digit"), and at a closing paren when the number
+    sits inside one."""
+    after = sentence[num_start:num_start + 60].split(";")[0]
+    # RC11 (run-28 gap 2): the attachment must not cross into the
+    # next list item — "31.67 on HMMT ..., and 28.03 on GraphWalks"
+    # attached GraphWalks to 31.67, whose own phrase says HMMT.
+    # A comma/semicolon/"and" followed by a number ends this
+    # number's phrase. A digit that is not a list item ("n=100")
+    # does not end it, so "(n=100) on Terminal-Bench" still
+    # attaches.
+    _list_m = re.search(r"(?:,|;|\band\b)\s*[$£€]?\d", after)
+    if _list_m:
+        after = after[:_list_m.start()]
+    # (1a) A number inside a parenthetical must not attach to a
+    # benchmark named after the closing paren — the name belongs to
+    # the next pair, not to this number. "SWE-2.1 roughly doubles
+    # SWE-2 on Terminal-Bench 4.1 (24.2 to 50.0) and on FrontierCode
+    # 2.0 (24.1 to 41.3)": without this bound the 50.0 (and the
+    # 24.2) attached to FrontierCode via the "on FrontierCode"
+    # after the paren, although both are Terminal-Bench figures.
+    # The bound applies only when the number is inside an open
+    # paren and the closing paren is the next paren character —
+    # a paren that OPENS after the number is an aside ("50.0 (up
+    # from 24.2) on FrontierCode") and does not bound the scan.
+    _depth = sentence[:num_start].count("(") - sentence[:num_start].count(")")
+    if _depth > 0:
+        _close = after.find(")")
+        _open = after.find("(")
+        if _close != -1 and (_open == -1 or _close < _open):
+            after = after[:_close]
+    return after
+
+
+def _generic_own_phrase_unknown_benchmark(sentence: str, num_start: int) -> bool:
+    """True when the number's own "on/in/at <Name>" phrase names
+    something the benchmark vocabulary does not recognize ("75.3%
+    on Online-Mind2Web") — the claim must stay bench-less rather
+    than take a farther, familiar label (RC11 maintenance, Dec 3,
+    2026; R34 gap 3). "for <Name>" is excluded: it points at an
+    owner, not a benchmark, so it never blocks an attachment
+    ("DeepSWE 31.5% for Ergo" keeps DeepSWE)."""
+    after = _generic_after_clause(sentence, num_start)
+    _own = re.search(r"\b(?:on|in|at)\s+(?:the\s+)?([A-Z][A-Za-z0-9._-]*)", after)
+    if not _own:
+        return False
+    return not any(s == _own.start(1) for s, _, _ in _generic_name_spans(after))
+
+
 def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
     """The benchmark name nearest the number, excluding org names —
     the benchmark the claim belongs to, when the sentence names one.
@@ -4788,63 +5055,13 @@ def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
     benchmark named BEFORE the number, longest wins a tie
     (\"Terminal-Bench-Science\" over \"Terminal-Bench\") — a benchmark
     named after the number never owns it (v1.8.8 r2 pinned rule)."""
-    def _name_spans(s: str):
-        spans = []
-        for m in _GENERIC_CAMEL_RE.finditer(s):
-            if m.group(0).lower() in _GENERIC_BENCH_ORG_STOPLIST:
-                continue
-            spans.append((m.start(), m.end(), m.group(0)))
-        for m in _GENERIC_BENCHMARK_PHRASE_RE.finditer(s):
-            hit = m.group(0)
-            canonical = ""
-            for p in _GENERIC_BENCHMARK_PHRASES:
-                if p.lower() == hit.lower():
-                    canonical = p
-                    break
-            # RC11 (run-28 gap 2): FCL is BFCL's short name — the same
-            # canonicalization _generic_benchmark_phrase applies, so
-            # the primary's "FCL v4: 73.28" keys as bench=bfcl, not
-            # bench=fcl, and meets the other docs' BFCL claims.
-            if canonical == "FCL":
-                canonical = "BFCL"
-            spans.append((m.start(), m.end(), canonical or hit))
-        # Position order: the attachment scan below breaks at 40 chars.
-        return sorted(spans)
-
     # (1) Attachment: the number's own "on/in/at/for <Name>" phrase.
     # The phrase must sit in the number's own clause — a ";" ends
     # the clause, so "scores 77.2 against 76.2; on Terminal-Bench
     # 2.0" never reads Terminal-Bench as the 76.2's benchmark
     # (v1.8.8 r2 pinned rule).
-    after = sentence[num_start:num_start + 60].split(";")[0]
-    # RC11 (run-28 gap 2): the attachment must not cross into the
-    # next list item — "31.67 on HMMT ..., and 28.03 on GraphWalks"
-    # attached GraphWalks to 31.67, whose own phrase says HMMT.
-    # A comma/semicolon/"and" followed by a number ends this
-    # number's phrase. A digit that is not a list item ("n=100")
-    # does not end it, so "(n=100) on Terminal-Bench" still
-    # attaches.
-    _list_m = re.search(r"(?:,|;|\band\b)\s*[$£€]?\d", after)
-    if _list_m:
-        after = after[:_list_m.start()]
-    # (1a) A number inside a parenthetical must not attach to a
-    # benchmark named after the closing paren — the name belongs to
-    # the next pair, not to this number. "SWE-2.1 roughly doubles
-    # SWE-2 on Terminal-Bench 4.1 (24.2 to 50.0) and on FrontierCode
-    # 2.0 (24.1 to 41.3)": without this bound the 50.0 (and the
-    # 24.2) attached to FrontierCode via the "on FrontierCode"
-    # after the paren, although both are Terminal-Bench figures.
-    # The bound applies only when the number is inside an open
-    # paren and the closing paren is the next paren character —
-    # a paren that OPENS after the number is an aside ("50.0 (up
-    # from 24.2) on FrontierCode") and does not bound the scan.
-    _depth = sentence[:num_start].count("(") - sentence[:num_start].count(")")
-    if _depth > 0:
-        _close = after.find(")")
-        _open = after.find("(")
-        if _close != -1 and (_open == -1 or _close < _open):
-            after = after[:_close]
-    for start, end, name in _name_spans(after):
+    after = _generic_after_clause(sentence, num_start)
+    for start, end, name in _generic_name_spans(after):
         if start > 40:
             break
         before_name = after[max(0, start - 15):start]
@@ -4862,20 +5079,32 @@ def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
         ws = re.match(r"\s+", rest)
         rest2 = rest[ws.end():] if ws else rest
         if rest2 and not _MODEL_TOKEN_RE.match(rest2):
-            for start, end, name in _name_spans(rest2):
+            for start, end, name in _generic_name_spans(rest2):
                 if start == 0:
                     return name
     # (2) Parenthesis: "Benchmark (N%)" — the name right before "(".
     before = sentence[max(0, num_start - 60):num_start]
     paren_best = ""
     paren_end = -1
-    for start, end, name in _name_spans(before):
+    for start, end, name in _generic_name_spans(before):
         if re.match(r"\s*\(\s*$", before[end:]):
             if end > paren_end or (end == paren_end and len(name) > len(paren_best)):
                 paren_end = end
                 paren_best = name
     if paren_best:
         return paren_best
+    # (2b) Own-phrase unknown-benchmark guard (RC11 maintenance,
+    # Dec 3, 2026; R34 gap 3): the number's own "on/in/at <Name>"
+    # phrase names something the vocabulary does not recognize
+    # ("75.3% on Online-Mind2Web") — do NOT fall back to the nearest
+    # known name before the number ("WebVoyager"), which manufactures
+    # a mislabel. An unknown benchmark keeps the claim bench-less
+    # rather than taking the nearest familiar label. The same guard
+    # also gates the two re-attachment fallbacks in claim
+    # construction (clause phrase, single-name-before), which would
+    # otherwise re-attach the farther name the resolver refused.
+    if _generic_own_phrase_unknown_benchmark(sentence, num_start):
+        return ""
     # (3) Nearest by distance, longest wins a tie — but ONLY among
     # benchmarks named BEFORE the number (v1.8.8 r2 pinned rule: a
     # benchmark named after a number never owns it — "scores 77.2
@@ -4886,7 +5115,7 @@ def _generic_benchmark(sentence: str, num_start: int = 0) -> str:
     best = ""
     best_dist = 10 ** 9
     best_len = 0
-    for start, end, name in _name_spans(sentence):
+    for start, end, name in _generic_name_spans(sentence):
         if end > num_start:
             continue
         dist = num_start - end
@@ -5752,7 +5981,8 @@ def extract_generic_quantitative_claims(
                 # Sim" over "RoboDojo") is the fuller name and wins.
                 clause_a, clause_b = _generic_clause_span(sentence, num["start"], num["end"])
                 clause_bench = _generic_benchmark_phrase(sentence[clause_a:clause_b])
-                if clause_bench and (not benchmark or clause_bench.startswith(benchmark)):
+                if clause_bench and (not benchmark or clause_bench.startswith(benchmark)) \
+                        and not _generic_own_phrase_unknown_benchmark(sentence, num["start"]):
                     benchmark = clause_bench
                 elif not clause_bench:
                     # v1.8.10b (RC10b, run-26 gap 3 follow-on): the
@@ -5777,7 +6007,7 @@ def extract_generic_quantitative_claims(
                             and _clause_camel[0] != benchmark \
                             and benchmark not in sentence[clause_a:clause_b]:
                         benchmark = _clause_camel[0]
-                if not benchmark:
+                if not benchmark and not _generic_own_phrase_unknown_benchmark(sentence, num["start"]):
                     # The benchmark may sit in another clause of the
                     # same sentence ("... in its internal CVE
                     # Rediscovery evaluation, compared with 78.3% for
@@ -8950,14 +9180,19 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
             "for the spans and reasons."
         )
     if speed_ratio_checks:
-        _src_bad = sum(1 for c in speed_ratio_checks
-                       if c["verdict"] in ("outside_tolerance", "mixed"))
+        assessed = {"within_tolerance", "outside_tolerance", "mixed"}
+        checked = sum(c["verdict"] in assessed for c in speed_ratio_checks)
+        flagged = sum(c["verdict"] in {"outside_tolerance", "mixed"}
+                      for c in speed_ratio_checks)
+        pending = len(speed_ratio_checks) - checked
         triage_summary += (
-            f" {len(speed_ratio_checks)} speed-ratio check(s): a claimed "
-            "multiplier was checked against measured task durations — "
-            f"{_src_bad} outside tolerance or mixed (headline figure vs measured "
-            "time). See speed_ratio_checks; a multiplier is never counted "
-            "as factual agreement."
+            f" Speed multipliers: {checked} assessed against measured durations, "
+            f"{pending} without a determinate check."
+        )
+        if checked:
+            triage_summary += f" Of those assessed, {flagged} outside tolerance or mixed."
+        triage_summary += (
+            " See speed_ratio_checks for reasons. Multipliers carry no factual agreement credit."
         )
     if separability:
         _src_notsep = sum(1 for s in separability

@@ -1716,6 +1716,69 @@ def _gate_inferred_primary(
     return inferred, False
 
 
+# Types that assert the document is NOT the originator of the claim:
+# a declared secondary (or tertiary) source reports on somebody
+# else's material, so the declaration itself settles custody as
+# non-origin. (Arch ruling Dec 3, 2026 §1 — custody decision table.)
+_CUSTODY_NON_ORIGIN_TYPES = {
+    "secondary", "secondary_market_article", "news_article", "tertiary",
+}
+
+
+def _custody_uncertainty_warning_applies(
+    declared_st: str, inferred_st: str, effective_st: str, gated: bool
+) -> bool:
+    """Decision table for the inferred-primary custody-uncertain flag.
+
+    Arch ruling Dec 3, 2026 §1: the tidy patch's
+    ``declared_st != "secondary"`` suppression is replaced, not
+    patched — it suppresses on one label without establishing
+    whether a real custody disagreement exists, and it cannot tell
+    uncertainty about custody from disagreement about custody.
+
+    Inputs are declared / inferred / effective custody. When the gate
+    fired, ``inferred_st`` is already the post-gate "secondary" and
+    the raw "primary" inference survives only as ``gated`` — so the
+    table reads the raw inference through ``gated``. The flag asserts
+    "available evidence does not establish that this publisher
+    originated the claim"; it is warranted exactly when custody is
+    genuinely uncertain or genuinely disputed:
+
+    - gated False: no flag. Nothing ever claimed primary.
+    - declared MISSING (auto / unknown / blank), a FORM type
+      ("article", "generic_article", ...) or a non-custody role
+      ("opinion", "social", ...): FIRE. The gate is the sole
+      determinant of the effective type and the origin is
+      undetermined. This is uncertainty, not disagreement — inferred
+      and effective agree (both secondary) and the warning still
+      fires, because agreement of the post-gate labels does not erase
+      the unevidenced primary signal the gate recorded.
+    - declared NON-ORIGIN and effective NON-ORIGIN: SUPPRESS. The
+      declaration settles custody as non-origin and the effective
+      type agrees; no live origin claim exists for the warning to
+      qualify. (The AlphaSignal case: declared secondary, inferred
+      secondary, effective secondary.)
+    - declared NON-ORIGIN but effective elsewhere: FIRE. The
+      declaration and the effective type disagree about custody.
+    - declared HIGH-TRUST (primary / first_hand / official / expert /
+      regulatory_filing): FIRE. The declaration claims origin, but
+      the text's own primary inference could not be evidenced — a
+      disagreement between the origin claim and the evidence.
+
+    Only this warning's condition changes. The underlying gating
+    reason, confidence, evidence and recommendation are untouched.
+    """
+    if not gated:
+        return False
+    declared = (declared_st or "").lower()
+    effective = (effective_st or "").lower()
+    if declared in _HIGH_TRUST_TYPES:
+        return True
+    if declared in _CUSTODY_NON_ORIGIN_TYPES:
+        return effective not in _CUSTODY_NON_ORIGIN_TYPES
+    return True
+
+
 def resolve_source_type_v2(
     declared: str, text: str, source_url: str, genre: str
 ) -> Tuple[str, str, str, float, bool, Dict]:
@@ -2624,9 +2687,18 @@ def analyze(
             flags.append("X news post includes engagement-bait cues; separate reporting from spread incentives.")
     if language_note:
         flags.append(language_note)
-    if resolve_notes.get("inferred_primary_gated"):
+    if _custody_uncertainty_warning_applies(
+        declared_st, inferred_st, effective_st,
+        bool(resolve_notes.get("inferred_primary_gated")),
+    ):
         # Arch review 2026-11-04: an inferred PRIMARY with no first-party
         # evidence is custody-uncertain, not "trusted at low confidence".
+        # Arch ruling 2026-12-03 §1: the decision table above decides
+        # whether the warning applies — uncertainty (missing/form
+        # declaration, gate the sole determinant) and disagreement
+        # (high-trust declaration claiming unevidenced origin) both
+        # warn; a settled non-origin declaration that the effective
+        # type agrees with does not.
         flags.append(
             "Source custody uncertain: available evidence does not establish "
             "that this publisher originated the claim. Treat as a lead pending verification."
@@ -3130,6 +3202,12 @@ def analyze(
         sponsorship_disclosure=sponsorship,
     )
     result = asdict(assessment)
+    # RC11 maintenance (Dec 3, 2026): the claimed publisher is also
+    # exposed at the top level of the analyze result, sourced from the
+    # custody breakdown, null when unavailable — so every response
+    # path that surfaces the result (the v1 envelope and the legacy
+    # raw-result endpoint) carries the same value as the nested field.
+    result["claimed_publisher_org"] = custody_breakdown.get("claimed_publisher_org")
     if economic_claims:
         result["statistical_claims"] = economic_claims
     if receipt:

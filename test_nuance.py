@@ -28,9 +28,35 @@ class Nuance(unittest.TestCase):
     def test_stance(self):
         for text in ['Neon is not three times faster than Carbon.', 'Neon could be three times faster than Carbon.', 'Is Neon three times faster than Carbon?']:
             with self.subTest(text=text):
-                row=self.compare(text,TIMES)['speed_ratio_checks'][0]
+                result = self.compare(text, TIMES)
+                row = result['speed_ratio_checks'][0]
+                self.assertIn('1 without a determinate check', result['triage_summary'])
+                self.assertNotIn('outside tolerance or mixed', result['triage_summary'])
                 self.assertEqual(row['verdict'],'uncheckable')
                 self.assertFalse(row['pairings'])
+    def test_speed_summary_assessed_batch(self):
+        # Arch ruling Dec 3, 2026 §1: an entirely assessed batch states
+        # the assessed count and the flagged count among them, and the
+        # prose stays faithful to the underlying verdicts.
+        result = self.compare(TITLE+'\n'+BODY, BODY, TIMES)
+        self.assertEqual([c['verdict'] for c in result['speed_ratio_checks']], ['within_tolerance'])
+        self.assertIn('1 assessed against measured durations, 0 without a determinate check', result['triage_summary'])
+        self.assertIn('Of those assessed, 0 outside tolerance or mixed', result['triage_summary'])
+        self.assertIn('Multipliers carry no factual agreement credit', result['triage_summary'])
+        # A flagged assessed batch: 10x against the same measured
+        # durations is outside tolerance, and the prose says so.
+        result = self.compare('Neon is ten times faster than Carbon.', TIMES)
+        self.assertEqual([c['verdict'] for c in result['speed_ratio_checks']], ['outside_tolerance'])
+        self.assertIn('1 assessed against measured durations, 0 without a determinate check', result['triage_summary'])
+        self.assertIn('Of those assessed, 1 outside tolerance or mixed', result['triage_summary'])
+    def test_speed_summary_mixed_batch(self):
+        # One assessed check and one uncheckable: the prose counts
+        # each honestly instead of implying both were checked.
+        result = self.compare(TITLE+'\n'+BODY, 'Neon is not three times faster than Carbon.', TIMES)
+        self.assertCountEqual([c['verdict'] for c in result['speed_ratio_checks']], ['within_tolerance', 'uncheckable'])
+        self.assertIn('1 assessed against measured durations, 1 without a determinate check', result['triage_summary'])
+        self.assertIn('Of those assessed, 0 outside tolerance or mixed', result['triage_summary'])
+        self.assertIn('Multipliers carry no factual agreement credit', result['triage_summary'])
     def test_diagnostic_contract(self):
         text=TITLE+'\nCoverage follows the official announcement today.'
         a=self.post('analyze',{'text':text,'source_name':'Journal 0'})

@@ -1562,6 +1562,53 @@ def _():
     assert any("closest primary source" in q for q in d["questions_to_ask"]), \
         f"expected the generic primary-source question, got {d['questions_to_ask']}"
 
+    # Declaring the same article secondary should preserve the finding
+    # without displaying a warning about an inferred-primary downgrade.
+    r = client.post("/api/v1/analyze", json={"text": text, "source_type": "secondary"})
+    d = r.get_json()
+    assert d["source_type"] == "secondary"
+    assert d["recommended_action"] != "use_as_anchor"
+    assert not any("Source custody uncertain" in f for f in d["flags"])
+
+
+@test("POST /api/v1/analyze: custody-uncertain warning follows the declared/inferred/effective decision table (RC11 maintenance, Dec 3 2026)")
+def _():
+    # Arch ruling Dec 3, 2026 §1: the tidy patch's
+    # `declared_st != "secondary"` suppression is replaced by a
+    # decision table over declared / inferred / effective custody.
+    # The DOI-quote text gates under every declaration (its raw
+    # inference is primary, unevidenced), so it exercises every row:
+    #   missing / form declaration -> warning (uncertainty: the gate
+    #     is the sole determinant; inferred and effective agree and
+    #     the warning still fires)
+    #   settled non-origin declaration that the effective type
+    #     agrees with -> no warning (secondary, tertiary)
+    #   high-trust declaration claiming unevidenced origin -> warning
+    #     (disagreement between the origin claim and the evidence)
+    #   non-custody role declaration ("opinion") -> warning
+    text = (
+        "A new study (doi:10.1038/s41586-024-12345-6) reports that a novel "
+        "catalyst doubles reaction efficiency. The paper's abstract describes "
+        "the methodology and a sample size of 240 participants, with results "
+        "significant at p=0.01."
+    )
+    cases = [
+        ("auto",      "secondary", True),
+        ("article",   "secondary", True),
+        ("secondary", "secondary", False),
+        ("tertiary",  "tertiary",  False),
+        ("primary",   "primary",   True),
+        ("opinion",   "opinion",   True),
+    ]
+    for declared, expected_effective, expect_flag in cases:
+        r = client.post("/api/v1/analyze", json={"text": text, "source_type": declared})
+        d = r.get_json()
+        assert d["source_type"] == expected_effective, \
+            f"declared {declared}: expected effective {expected_effective}, got {d['source_type']}"
+        has_flag = any("Source custody uncertain" in f for f in d["flags"])
+        assert has_flag == expect_flag, \
+            f"declared {declared}: expected custody-uncertain flag {expect_flag}, got {d['flags']}"
+
 
 @test("POST /api/v1/analyze: a hosted fake stays capped when a DOI or announcement voice is added (v1.8.4)")
 def _():
@@ -2602,6 +2649,7 @@ def _():
     })
     d = r.get_json()
     cb = d["custody_breakdown"]
+    assert d["claimed_publisher_org"] == cb["claimed_publisher_org"]
     assert cb["claimed_publisher_org"] == "sq magazine", \
         f"publisher must be sq magazine, got {cb['claimed_publisher_org']}"
     assert cb["claimed_publisher_org_reason"] == "feed-declared publisher (source name)", \
@@ -2609,6 +2657,21 @@ def _():
     assert cb["feed_declared_publisher"] == "sq magazine"
     assert "antigravity" in cb["organizations_mentioned"], \
         f"antigravity must be recorded as mentioned, got {cb['organizations_mentioned']}"
+    # The legacy raw-result endpoint carries the same top-level
+    # publisher field as the v1 envelope (RC11 maintenance, Dec 3
+    # 2026: nested and top-level fields stay consistent across the
+    # response paths that emit custody_breakdown).
+    r = client.post("/api/analyze", json={
+        "text": ("Google Antigravity's coding tool is included for Ultra subscribers. "
+                 "The new model scored 49.1% on FrontierCode 2.0."),
+        "source_type": "secondary",
+        "source_name": "SQ Magazine — Google Unleashes Gemini 4 Carbon, Its Most Powerful AI Model",
+        "source_url": "https://sqmagazine.co.uk/google-releases-gemini-4-carbon/",
+    })
+    d = r.get_json()
+    assert d["claimed_publisher_org"] == "sq magazine", \
+        f"legacy path publisher must be sq magazine, got {d.get('claimed_publisher_org')}"
+    assert d["claimed_publisher_org"] == d["custody_breakdown"]["claimed_publisher_org"]
     # No source_name and no feed header: the publisher is UNKNOWN,
     # with a reason — never a body word.
     r = client.post("/api/v1/analyze", json={
@@ -2619,6 +2682,7 @@ def _():
     })
     d = r.get_json()
     cb = d["custody_breakdown"]
+    assert d["claimed_publisher_org"] is None
     assert cb["claimed_publisher_org"] is None, \
         f"publisher must be unknown without a declaration, got {cb['claimed_publisher_org']}"
     assert cb["claimed_publisher_org_reason"] == \

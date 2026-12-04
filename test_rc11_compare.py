@@ -9,6 +9,7 @@ import unittest
 
 from app import app as flask_app
 from signal_compare import (
+    _generic_is_version,
     compare_documents,
     extract_generic_quantitative_claims,
     extract_numeric_claims,
@@ -431,6 +432,177 @@ class ChunkedCompare(unittest.TestCase):
         r = self.client.post("/api/v1/analyze", json={"text": self._long_doc(14147)})
         self.assertEqual(r.status_code, 413)
         self.assertEqual(r.get_json()["error"], "text_too_long")
+
+
+class RC11Maintenance(unittest.TestCase):
+    """RC11 maintenance track, Dec 3, 2026 — live R31–R34 gap guards.
+
+    Every fixture is freshly invented (invented model and benchmark
+    names), never the frozen corpora or the R27–R30 feeds.
+    """
+
+    def test_bare_integer_version_after_unknown_model_name(self):
+        # R32 gap 10: "Nemotron 4" minted 4.0 claims (agents / tokens /
+        # score / features) in the live pass — the closed model-token
+        # list cannot know every new family, so the shape decides: a
+        # bare integer directly after a capitalized name token is the
+        # name's version, not a value.
+        claims = _all_claims(
+            "The centerpiece of the announcement is Zorblax 4, led by "
+            "Zorblax 4 Super, designed to run complex agents while "
+            "reducing the load per GPU.")
+        self.assertFalse([c for c in claims if c["numeric_value"] == 4.0],
+                         f"Zorblax 4 must not mint 4.0, got {claims}")
+        claims = _all_claims("Quix 2, a family of open web agents, scores well.")
+        self.assertFalse([c for c in claims if c["numeric_value"] == 2.0])
+
+    def test_bare_integer_version_guard_keeps_real_counts(self):
+        # The guard is shape-only: a count after a function word, a
+        # month, or an ordinal still mints — and a versioned name
+        # never swallows the sentence's real score.
+        claims = _all_claims("The 4 models were tested on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 4.0])
+        claims = _all_claims("First 4 models were tested on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 4.0])
+        claims = _all_claims("Zorblax 4 scored 82.5% on WebVoyager.")
+        self.assertFalse([c for c in claims if c["numeric_value"] == 4.0])
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 82.5
+                         and "bench=webvoyager" in c["entity_key"]])
+
+    def test_version_guard_lets_capitalized_verb_and_unit_mint(self):
+        # Repair (Dec 4, 2026 — R34 "Lists 80" defect): the bare-integer
+        # version guard ate a correctly-minted size claim because the
+        # preceding token "Lists" is a capitalized verb, not a
+        # versioned name. A capitalized reporting/counting verb is
+        # not a name, and a bare integer directly followed by a
+        # measurement unit is a measurement, not a version.
+        # The exact R34 sentence mints the 80.0 size claim again.
+        claims = _all_claims(
+            "27B Card Lists 80 GB GPU Memory, Tested on Two H100s; "
+            "4B Fits 16 to 24 GB")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 80.0],
+                        f"Lists 80 GB must still mint 80.0, got {claims}")
+        # "Lists 4 benchmarks" — the guard itself must not flag the
+        # 4 as a version (asserted at guard level, since a bare
+        # count with no metric cue does not mint at all — pre-existing
+        # behaviour, same as "First 4 models shipped in March");
+        # with a cue it mints as a real count.
+        _s = "Lists 4 benchmarks"
+        self.assertFalse(_generic_is_version(_s, _s.index("4"), _s.index("4") + 1))
+        claims = _all_claims("Lists 4 benchmarks on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 4.0],
+                        f"Lists 4 benchmarks must mint 4.0, got {claims}")
+        # Same shape, other listed verbs.
+        _s = "Scores 4 out of 5"
+        self.assertFalse(_generic_is_version(_s, _s.index("4"), _s.index("4") + 1))
+        # The repair must not unblock real versions: a name token
+        # before the integer still blocks, and a unit after a name
+        # does not rescue it ("Zorblax 4" is followed by a verb,
+        # not a unit — see test_bare_integer_version_after_unknown_model_name).
+        _s = "Zorblax 4 scored 82.5% on WebVoyager."
+        self.assertTrue(_generic_is_version(_s, _s.index("4"), _s.index("4") + 1))
+
+    def test_numbered_thing_noun_still_mints(self):
+        # Regression (Nov 9 packet): "Figure 3 alt text gives mean
+        # rewards" mints a 3.0 claim the suites pin — "Figure 3"
+        # names the third figure, not a versioned product, so the
+        # bare-integer guard must not eat it. Same for the
+        # abbreviated form "Fig. 3".
+        claims = _all_claims("Figure 3 shows the results on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 3.0],
+                        f"Figure 3 must still mint 3.0, got {claims}")
+        claims = _all_claims("Fig. 3 shows the results on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 3.0],
+                        f"Fig. 3 must still mint 3.0, got {claims}")
+        claims = _all_claims("Step 3 of the pipeline runs on WebVoyager.")
+        self.assertTrue([c for c in claims if c["numeric_value"] == 3.0])
+
+    def test_magnitude_size_descriptor_is_not_a_count(self):
+        # R34: "27B dense models" minted 27,000,000,000 models and
+        # "a 4B agent" minted 4,000,000,000 agents. A magnitude letter
+        # before a sized object names the size, not a count of billions.
+        claims = _all_claims(
+            "Size: 4B, 9B and 27B dense models, fine-tuned from a base model.")
+        self.assertFalse([c for c in claims
+                          if c["numeric_value"] in (4000000000.0, 9000000000.0, 27000000000.0)],
+                         f"size descriptors must not mint counts, got {claims}")
+        claims = _all_claims(
+            "ZorblaxRL reports 67.0% on Loom2Web for a 4B agent.")
+        self.assertFalse([c for c in claims if c["numeric_value"] == 4000000000.0])
+        self.assertTrue([c for c in claims if c["numeric_value"] == 67.0])
+
+    def test_magnitude_positive_counts_still_mint(self):
+        # B2 controls (Arch ruling §2, Dec 4, 2026): the narrowed
+        # guard suppresses size descriptors but must NOT lose
+        # genuine counts — "served 4B agents" and "evaluated 2M
+        # models" mint exactly as pristine RC11 mints them.
+        # (Note: 2M is two million, 2,000,000.0 — not 2e9.)
+        claims = _all_claims("The platform served 4B agents.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 4000000000.0
+                         and "agents" in c["entity_key"]],
+                        f"served 4B agents must still mint 4e9, got {claims}")
+        claims = _all_claims("Researchers evaluated 2M models.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 2000000.0
+                         and "models" in c["entity_key"]],
+                        f"evaluated 2M models must still mint 2e6, got {claims}")
+        # And the size descriptor still does not mint.
+        claims = _all_claims("A 4B agent completed the task.")
+        self.assertFalse([c for c in claims
+                          if c["numeric_value"] == 4000000000.0],
+                         f"a 4B agent must not mint a count, got {claims}")
+
+    def test_magnitude_count_nouns_still_mint(self):
+        # The removal is narrow: countable units after a magnitude
+        # letter still mint ("2B parameters", "420M tokens").
+        claims = _all_claims("The model has 2B parameters.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 2000000000.0
+                         and "parameters" in c["entity_key"]])
+        claims = _all_claims("420M tokens were processed.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 420000000.0
+                         and "tokens" in c["entity_key"]])
+
+    def test_unknown_benchmark_in_own_phrase_stays_benchless(self):
+        # R34 gap 3: "94.2% on WebVoyager and 75.3% on
+        # Online-Mind2Web" labelled the 75.3 WebVoyager — the
+        # number's own phrase names an unknown benchmark, so the
+        # claim stays bench-less instead of taking the nearest
+        # familiar label. (Loom2Web is invented: hyphen-free but
+        # digit-interrupted, so it matches neither the CamelCase
+        # pattern nor the phrase list — the same shape as the live
+        # unknown name.)
+        claims = _all_claims(
+            "The 27B model hits 94.2% on WebVoyager and 75.3% on Loom2Web.")
+        hit_942 = [c for c in claims if c["numeric_value"] == 94.2]
+        self.assertTrue(hit_942)
+        self.assertTrue(all("bench=webvoyager" in c["entity_key"] for c in hit_942))
+        hit_753 = [c for c in claims if c["numeric_value"] == 75.3]
+        self.assertTrue(hit_753)
+        self.assertTrue(all("bench=" not in c["entity_key"] for c in hit_753),
+                        f"75.3 must stay bench-less, got {hit_753}")
+
+    def test_unknown_benchmark_guard_keeps_known_attachments(self):
+        # The guard is own-phrase-only: a known benchmark still
+        # attaches, a known bench before the number still attaches
+        # when the number has no own-phrase benchmark, and "for
+        # <owner>" never blocks the nearest-before fallback.
+        claims = _all_claims("The model hits 94.2% on WebVoyager.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 94.2
+                         and "bench=webvoyager" in c["entity_key"]])
+        claims = _all_claims("On WebVoyager, the model scored 82.0%.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 82.0
+                         and "bench=webvoyager" in c["entity_key"]])
+        claims = _all_claims("DeepSWE 74.2% and 31.5% for Zorblax.")
+        self.assertTrue([c for c in claims
+                         if c["numeric_value"] == 31.5
+                         and "bench=deepswe" in c["entity_key"]],
+                        f"for <owner> must not block DeepSWE, got {claims}")
 
 
 if __name__ == "__main__":

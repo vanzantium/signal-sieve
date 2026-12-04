@@ -635,6 +635,10 @@ _OPENAPI_SPEC: dict = {
                         "type": "object",
                         "description": "Structural inventory: numeric anchors, named sources, receipts.",
                     },
+                    "claimed_publisher_org": {
+                        "type": ["string", "null"],
+                        "description": "Publisher named by the feed. Identity verification is reported separately.",
+                    },
                     "custody_breakdown": {
                         "type": "object",
                         "description": (
@@ -1477,8 +1481,10 @@ def api_v1_analyze():
             response[field] = result[field]
     if result.get("evidence_shape"):
         response["evidence_shape"] = result["evidence_shape"]
-    if result.get("custody_breakdown"):
-        response["custody_breakdown"] = result["custody_breakdown"]
+    custody = result.get("custody_breakdown") or {}
+    response["claimed_publisher_org"] = custody.get("claimed_publisher_org")
+    if custody:
+        response["custody_breakdown"] = custody
     if result.get("x_post_assessment"):
         response["x_post_assessment"] = result["x_post_assessment"]
     if result.get("bias_adjustment"):
