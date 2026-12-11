@@ -491,7 +491,9 @@ def _infer_source_type_from_signals(text: str, source_url: str = "") -> str:
     # "according to" quoting the source's own CEO, or "reported" on
     # the source's own scores, is not secondary reporting.
     if any(_secondary_cue_present(c, text, t)
-           for c in ("reported", "according to", "sources said")):
+           for c in ("reported", "according to", "sources said")) \
+            or _says_cue_fires(text, t) \
+            or _announcement_reference_fires(text, t):
         return "secondary"
     return "unknown"
 
@@ -595,7 +597,13 @@ _RESEARCH_CONDUCT_RE = re.compile(
     # the authors' own work, in the same voice the essay-form
     # extension already covers. "Use" stays out: "we use X" is also
     # how a news outlet talks about a tool.
-    r"|present|adapt(?:ed|ing)?|implement(?:ed|ing)?)\b"
+    # Gaps build 2026-12-06 (G4, Dec 5 run 36): the HF primary's
+    # "We collaborated with the Qwen Team" is the same class — joint
+    # research conduct about the authors' own work. Detection only:
+    # it does not move the verdict (the hosted-ownership cap still
+    # holds the HF blog at 0.60), it only stops the voice from
+    # reading as absent.
+    r"|present|adapt(?:ed|ing)?|implement(?:ed|ing)?|collaborat(?:e|es|ed|ing)?)\b"
     r"|"
     r"\bour\s+(?:study|trial|research|experiment|cohort|measurements?|datasets?)\b",
     re.I,
@@ -803,6 +811,99 @@ def _according_to_fires(text: str, low: str) -> bool:
         found = True
         if not _attribution_names_self(low[m.end():m.end() + 60], targets):
             return True
+    return False
+
+
+# A self-role tail before a "says"/"said" verb: the attribution is
+# the source speaking about itself ("we said", "our CEO said", "the
+# company said"), not reporting on a third party.
+_SAYS_SELF_TAIL_RE = re.compile(
+    r"(?:\bwe\b|\bour\s+(?:ceo|founder|chairman|chief|president|team|researchers?)\b"
+    r"|\bthe\s+company\b|\bits\s+(?:ceo|founder|chairman)\b"
+    r"|\bthe\s+(?:founder|chairman|chief executive|ceo|president)\b)\s*[,;:]?\s*$",
+    re.I,
+)
+
+
+def _says_cue_fires(text: str, low: str) -> bool:
+    """True when some "X says/said" occurrence attributes to a named
+    third party. Gaps build 2026-12-08 (run-39 gap 9): "Cohere says"
+    is the only attribution verb in the ChainAIWire secondary, and
+    the cue list ("reported", "according to", "sources said") never
+    sees it, so the doc infers "unknown" against a declared
+    secondary. The attributed party sits BEFORE the verb, so the
+    check reads backwards: the trailing run of capitalized words
+    before "says"/"said" must name someone other than the source
+    itself. A lowercase subject ("we said", "the report says",
+    "the company said") never fires — the safe direction, since a
+    primary quoting its own people must not read as secondary
+    reporting; a named third party ("Cohere says" in a
+    ChainAIWire article) does."""
+    targets = _self_quotation_targets(text)
+    for m in re.finditer(r"\b(?:says|said)\b", low):
+        before = text[max(0, m.start() - 60):m.start()]
+        if _SAYS_SELF_TAIL_RE.search(before):
+            continue
+        run = re.search(
+            r"([A-Z][A-Za-z0-9_-]*(?:[ \t]+[A-Z][A-Za-z0-9_-]*)?)\s*[,;:]?\s*$",
+            before)
+        if not run:
+            continue
+        if any(t in targets for t in run.group(1).lower().split()):
+            continue
+        return True
+    return False
+
+
+# A reference to another publisher's announcement ("Detailed on the
+# News From Google blog", "per Google's post"): the document
+# attributes the news to somebody else's publication, so it is
+# reporting on the announcement, not making it. The publication
+# name must be capitalized words — a named publication, not "the
+# company blog" prose — and the verb is a reporting verb, never a
+# bare launch verb: a third-person press release ("Google has
+# officially launched ...") is still a primary, so "has launched"
+# on its own is NOT a cue here.
+_ANNOUNCEMENT_REFERENCE_RE = re.compile(
+    r"\b(?:[Dd]etailed|[Aa]nnounced|[Dd]escribed|[Cc]overed|"
+    r"[Rr]eported|[Pp]ublished|[Oo]utlined)\s+"
+    r"(?:on|in)\s+(?:the\s+)?"
+    r"((?:[A-Z][A-Za-z0-9'&.-]*\s+){1,4}?)"
+    r"(?:blog|post|announcement)\b",
+)
+_PER_PUBLICATION_POST_RE = re.compile(
+    r"\b[Pp]er\s+([A-Z][A-Za-z0-9'&.-]*)(?:'s)?\s+(?:post|blog|announcement)\b",
+)
+
+
+def _announcement_reference_fires(text: str, low: str) -> bool:
+    """True when some announcement-reference occurrence attributes
+    the news to a publication other than the source itself. Gaps
+    build 2026-12-10 (run-40 gap: Chrome Unboxed infers "unknown"
+    against a declared secondary): its only attribution is
+    "Detailed on the News From Google blog" — no "reported" /
+    "according to" / "says" cue fires, so the inference abstains.
+    The self-exemption mirrors _according_to_fires: the named
+    publication is compared against the feed header's declared
+    publisher ("Chrome Unboxed" vs "News From Google" — no
+    overlap, fires; a Google post saying "Detailed on the Google
+    blog" names itself and does not fire). The header org is the
+    only exemption source — the text-mined claimed org would
+    suppress the cue wrongly (Chrome Unboxed's body names Google
+    as the news subject, not as its own publisher). With no feed
+    header, there is nothing to exempt against and the cue fires:
+    secondary is the safe default for an article-form document."""
+    header_org = _header_claimed_org(text)
+    own_tokens = set(header_org.split()) if header_org else set()
+    for m in _ANNOUNCEMENT_REFERENCE_RE.finditer(text):
+        pub_tokens = set(m.group(1).lower().split())
+        if own_tokens and pub_tokens & own_tokens:
+            continue
+        return True
+    for m in _PER_PUBLICATION_POST_RE.finditer(text):
+        if own_tokens and m.group(1).lower() in own_tokens:
+            continue
+        return True
     return False
 
 
@@ -1042,6 +1143,11 @@ def _has_first_party_primary_evidence(text: str, source_url: str = "") -> bool:
 # check is the independent signal available here, and its limits are
 # stated, not hidden.
 _ARTIFACT_HOSTS = ("huggingface.co", "github.com", "gitlab.com")
+# Gaps build 2026-12-06 (G4): first path segments on an artifact host
+# that name a platform section, not an org namespace ("blog" on
+# huggingface.co/blog/...). Deliberately small — only sections that
+# actually appear in feeds.
+_PLATFORM_SECTION_SEGMENTS = frozenset({"blog", "docs", "papers"})
 _RELEASE_METADATA_MARKERS = (
     "model card", "license", "release", "version", "parameters",
     "pre-train", "pretrain", "checkpoint", "weights",
@@ -1137,6 +1243,13 @@ def _org_token_clean(tok: str) -> str:
 def _is_org_token(tok: str) -> bool:
     tok = _org_token_clean(tok)
     if len(tok) < 2 or tok.lower() in _RESERVED_ORG_LABELS:
+        return False
+    # Gaps build 2026-12-06 (C2): a token opening with a quote is a
+    # quoted title, never an org name — the comma+quote header form
+    # ("# Secondary: af.net, \"Alibaba Releases ...\"") used to extend
+    # the org through the title ("af.net \"alibaba releases ...\"")
+    # because the quote's inner capital passed the camelCase test.
+    if tok[0] in ("\"", "“", "‘", "'"):
         return False
     if tok[0].isupper():
         return True
@@ -1250,15 +1363,28 @@ def _parse_org_prefix(segment: str) -> Tuple[str, int]:
 # parsed by _parse_org_prefix (parentheticals, multi-word names,
 # camelCase, dotted names) — the label prefix stays required, so a
 # bare line starting with a capitalized word is not a header.
+# Gaps build 2026-12-06 (C2, Dec 5/6 runs): the pipeline's current
+# header form, "# Primary: <Org> — <Title>" / "# Secondary: <Org>,
+# <Title>", was not accepted at all — the bare-label alternative needs
+# a line start, and the "#" blocks it. The "#"-label alternative below
+# accepts it. The match is case-insensitive: the pipeline writes its
+# labels Titlecase ("# Primary:", "# Secondary:") while older feeds
+# use capitals ("PRIMARY SOURCE — ..."). "# Primary paper: <Authors>
+# — ..." deliberately does NOT match: it names the author list, not a
+# publisher, and an author surname must never become the claimed
+# publisher (arXiv papers are declared caller-side as source_name
+# "arXiv — <Title>").
 _HEADER_LABEL_RE = re.compile(
     r"^(?:"
     r"#\s*Source\s*\d+\s*[—\-]\s*(?:(?:PRIMARY(?:\s+SOURCE|\s+COMPANION)?|SECONDARY(?:\s+SOURCE)?|TERTIARY(?:\s+SOURCE)?|COVERAGE)\s*[—\-:]\s*)?"
+    r"|"
+    r"#\s*(?:PRIMARY(?:\s+SOURCE|\s+COMPANION)?|SECONDARY(?:\s+SOURCE)?|TERTIARY(?:\s+SOURCE)?|COVERAGE)\s*[—\-:]\s*"
     r"|"
     r"(?:PRIMARY(?:\s+SOURCE|\s+COMPANION)?|SECONDARY(?:\s+SOURCE)?|TERTIARY(?:\s+SOURCE)?|COVERAGE)\s*[—\-:]\s*"
     r"|"
     r"[Ss]ource:\s*"
     r")",
-    re.M,
+    re.M | re.I,
 )
 
 # Release/authorship verbs, for the "by X" byline gate (v1.8.6, P1).
@@ -1277,12 +1403,22 @@ def _header_claimed_org(text: str) -> str:
     one. Returns the lowercased slug or "" when no feed header names
     an org. The header is the feed's own declaration of who published
     the document — it says who the feed SAYS published it, never who
-    actually controls the artifact."""
-    m = _HEADER_LABEL_RE.search(text)
-    if not m:
-        return ""
-    org, _end = _parse_org_prefix(text[m.end():])
-    return org
+    actually controls the artifact.
+
+    Gaps build 2026-12-06 (G2, Dec 5/6 runs): the "[Ss]ource:"
+    alternative matches a mid-body figure caption ("Source: Alibaba's
+    benchmark chart...", "Source: Crashtral paper, arXiv ...") as if
+    it were a feed header. A "Source:" label only counts in the header
+    zone (first 600 chars — the same header-zone precedent as the
+    X-news-post receipt date at _HEADER_MONTH_DATE_RE). A "Source:"
+    match at or past 600 chars is skipped and the search continues.
+    """
+    for m in _HEADER_LABEL_RE.finditer(text):
+        if m.group(0).lower().startswith("source:") and m.start() >= 600:
+            continue
+        org, _end = _parse_org_prefix(text[m.end():])
+        return org
+    return ""
 
 
 def _feed_declared_org(source_name: str) -> str:
@@ -1373,12 +1509,48 @@ def _by_date(match, text):
 
 
 def _byline_name(text: str) -> Optional[str]:
-    """The individual byline ("by X") when one sits in the byline
-    zone (the first ~600 chars), as written. None when the document
-    names no byline there — a mid-document "by X" is a mention, not a
-    byline. A person's name, not an org slug, so the case is kept."""
-    return next((m.group(1) for m in _CLAIMED_ORG_RES[2].finditer(text[:600])
-                 if not _by_date(m, text)), None)
+    """The individual byline when one sits in the byline zone (the
+    first ~600 chars), as written. None when the document names no
+    byline there — a mid-document "by X" is a mention, not a byline.
+    A person's name, not an org slug, so the case is kept.
+
+    Gaps build 2026-12-08 (run-39 gap 7): a byline names a person,
+    and a person usually has two names — "By PJ Simon" used to read
+    as "PJ" because the shared "by X" construction captures one
+    word. The byline has its own pattern (up to two capitalized
+    words); the claimed-org construction keeps its single word,
+    since an org slug is one token.
+
+    Gaps build 2026-12-10 (run-40/41 byline): the bare "\\b[Bb]y"
+    match fired on mid-sentence mentions inside the zone — "Led by
+    Neon, Gemini 4 models ..." minted byline "Neon", and
+    "Announced December 9 by CEO Sundar Pichai" minted "CEO
+    Sundar". A byline is a line-anchored construction, so the match
+    is now anchored to a real one: a line starting with "By <Name>",
+    or a line starting with "Author:" / "Authors:" <Name> (the
+    feeds' own form — "Authors: Bea Alessio, Group Product
+    Manager, ...; Nicole Segaran, ..." reads as the first author
+    only). Lowercase mid-sentence "by X" never matches. The
+    claimed-org "by X" construction (_CLAIMED_ORG_RES) is untouched
+    — that is a different field."""
+    zone = text[:600]
+    candidates = []
+    for pat in (_BYLINE_RE, _BYLINE_AUTHOR_RE):
+        for m in pat.finditer(zone):
+            if not _by_date(m, text):
+                candidates.append((m.start(), m.group(1)))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda c: c[0])[1]
+
+
+# The byline patterns (see _byline_name above): a line starting with
+# "By <Name>" with the full name, up to two capitalized words, or a
+# line starting with "Author:" / "Authors:" <Name> (first author
+# only when several are listed). Both are line-anchored — a
+# mid-sentence "by X" is a mention, not a byline.
+_BYLINE_RE = re.compile(r"^[ \t]*By\s+([A-Z][A-Za-z0-9_-]{1,30}(?:[ \t]+[A-Z][A-Za-z0-9_-]{1,30})?)\b", re.M)
+_BYLINE_AUTHOR_RE = re.compile(r"^[ \t]*Authors?:\s+([A-Z][A-Za-z0-9_-]{1,30}(?:[ \t]+[A-Z][A-Za-z0-9_-]{1,30})?)\b", re.M)
 
 # Authorship constructions that name a releaser/author, in priority
 # order. The captured group is the claimed org. Patterns are
@@ -1577,6 +1749,19 @@ def _hosted_namespace_matched(
     host = urlparse(source_url).netloc.lower()
     # (a) Platform namespace: the artifact host assigned this org slug.
     if any(host == h or host.endswith("." + h) for h in _ARTIFACT_HOSTS):
+        # Gaps build 2026-12-06 (G4, Dec 5 run 36): a platform SECTION
+        # as the first path segment ("blog" on huggingface.co/blog/...)
+        # is not an org namespace at all — a blog post's host IS the
+        # publisher, and calling the section a namespace mismatch
+        # misdescribes the hosting. Still no match (a section never
+        # matches an org), only the reason changes, so no downstream
+        # logic that branches on matched True/False moves. Deliberately
+        # small: only sections that actually appear in feeds.
+        if parts and parts[0].lower() in _PLATFORM_SECTION_SEGMENTS:
+            return False, (
+                f"first path segment {parts[0]!r} on {host} is a platform "
+                f"section, not an org namespace — namespace check not applicable"
+            )
         if parts and parts[0].lower() == org:
             return True, (
                 f"source URL namespace {parts[0]!r} on {host} matches "
@@ -1819,6 +2004,17 @@ def resolve_source_type_v2(
     if gated and (declared_norm in _FORM_TYPES or declared_norm in ("auto", "unknown", "")):
         effective = "secondary"
         confidence = max(confidence, 0.70)
+    if gated and inferred == declared_norm:
+        # Gaps build 2026-12-08 (run-39 gap 8): the gate resolved the
+        # contradiction that produced the 0.40 conflict confidence
+        # (a declared secondary vs an inferred primary that was
+        # really a "methodology" mention in a news article) — the
+        # gated inference now AGREES with the declaration, so the
+        # confidence is the agreement value, not the conflict value.
+        # Without this the custody layer reports a "mismatch" and
+        # scales custody down for a contradiction that no longer
+        # exists.
+        confidence = max(confidence, 0.90)
 
     # First-party announcement exemption (Sieve gap 2026-11-02, generalized
     # 2026-11-04 per Arch): a declared high-trust type on a first-person
@@ -2460,6 +2656,13 @@ def analyze(
         if gated_fallback and (declared_st in _FORM_TYPES or declared_st in ("auto", "unknown", "")):
             effective_st = "secondary"
             st_confidence = max(st_confidence, 0.70)
+        if gated_fallback and inferred_st == declared_st:
+            # Gaps build 2026-12-08 (run-39 gap 8): same restoration
+            # as resolve_source_type_v2 — the gate resolved the
+            # contradiction behind the 0.40 conflict confidence, so
+            # the gated inference agreeing with the declaration
+            # carries the agreement value.
+            st_confidence = max(st_confidence, 0.90)
         resolve_notes = {
             "first_party_exemption": False,
             "exemption_reason": _first_party_announcement(raw)[1],
@@ -3208,6 +3411,13 @@ def analyze(
     # path that surfaces the result (the v1 envelope and the legacy
     # raw-result endpoint) carries the same value as the nested field.
     result["claimed_publisher_org"] = custody_breakdown.get("claimed_publisher_org")
+    # Gaps build 2026-12-10 (run-40/41 byline): the byline is also
+    # exposed at the top level, same precedent as
+    # claimed_publisher_org above (RC11 maintenance, Dec 3, 2026) —
+    # so every response path that surfaces the result carries the
+    # same value as the nested custody-breakdown field instead of
+    # silently dropping it.
+    result["byline"] = custody_breakdown.get("byline")
     if economic_claims:
         result["statistical_claims"] = economic_claims
     if receipt:

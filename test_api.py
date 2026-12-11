@@ -3541,7 +3541,15 @@ def _():
     assert not d.get("conflicts"), f"Nov 9 must have 0 conflicts, got {d.get('conflicts')}"
     assert len(d.get("shared_claims", [])) == 33, len(d.get("shared_claims", []))
     assert len(d.get("alignment", [])) == 32, len(d.get("alignment", []))
-    assert len(d.get("unique_claims", [])) == 43, len(d.get("unique_claims", []))
+    # Gaps build 2026-12-10 (run-41 gap 3): unique 43 -> 41. The
+    # agents cue no longer fires from anywhere in the sentence — it
+    # is a count, not the product name. Two Nov 9 unique claims were
+    # agents mislabels and are gone: the primary's "25 evaluation
+    # questions" and "128 dreaming sessions" (Opus 5 agents ran
+    # them) minted as agents claims; the 128 now correctly joins
+    # the sessions clarification group and the 25 does not mint.
+    # Shared / aligned are unchanged (33 / 32).
+    assert len(d.get("unique_claims", [])) == 41, len(d.get("unique_claims", []))
     clar = [c for c in d.get("needs_source_clarification", [])
             if c["entity_key"] == "generic|task_count|sessions|||opus-5"]
     assert len(d.get("needs_source_clarification", [])) == 1, \
@@ -3692,12 +3700,35 @@ def _():
     # Final review (RC2): 12 shared / 12 aligned / 36 uniques — four
     # ledger figures extracted but left as uniques. Live v1.8.8: 16
     # shared / 16 aligned / 26 uniques. After the fix: live's numbers.
+    # Subject-attribution build 2026-12-08: 17 shared / 17 aligned /
+    # 24 uniques. The +1 is a genuine alignment the benchmark merge's
+    # span-slugs guard had been blocking by a bug — _ctx_bench was
+    # passed the whole entity key instead of the key's ctx part, so
+    # target_bench was always "" and the guard refused every
+    # attachment whose sentence named any benchmark. The two 51%
+    # relative-improvement claims are the same figure (GPT-6 Cyber's
+    # ~51% gain over GPT-5.6 Cyber on ExploitGym, 48.5 vs 32.1):
+    # primary states it directly, TSN derives it in the same
+    # sentence. They align now; the count change is the fix, not a
+    # weakening.
     d = _packet_compare("2026-11-07", _NOV7_FEEDS)
     assert d.get("agreement_status") == "aligned", d.get("agreement_status")
     assert not d.get("conflicts"), f"Nov 7 must have 0 conflicts, got {d.get('conflicts')}"
-    assert len(d.get("shared_claims", [])) == 16, len(d.get("shared_claims", []))
-    assert len(d.get("alignment", [])) == 16, len(d.get("alignment", []))
-    assert len(d.get("unique_claims", [])) == 26, len(d.get("unique_claims", []))
+    assert len(d.get("shared_claims", [])) == 17, len(d.get("shared_claims", []))
+    assert len(d.get("alignment", [])) == 17, len(d.get("alignment", []))
+    # Gaps build 2026-12-10 (run-41 gap 3): unique 24 -> 23. The
+    # agents cue no longer fires from anywhere in the sentence —
+    # three Nov 7 Linux-feed claims were agents mislabels and are
+    # re-keyed to what they count: "5,034 audit targets" is now
+    # targets, "2,308 candidate findings" is now candidates, "10
+    # new exploitation techniques" is now techniques. Net -1: the
+    # candidates claim already existed as a unique, so removing
+    # three agents claims and adding targets + techniques loses
+    # one. Shared / aligned are unchanged (17 / 17).
+    assert len(d.get("unique_claims", [])) == 23, len(d.get("unique_claims", []))
+    av51 = _aligned_values(d, "generic|percentage|relative improvement|bench=exploitgym||gpt-5-6-cyber")
+    assert len(av51.get(51.0, [])) == 2, \
+        f"relative-improvement 51 must align primary + TSN, got {av51}"
     av = _aligned_values(d, "generic|percentage|out-of-scope avoidance|||gpt-6-cyber")
     assert sorted(av.get(99.93, [])) and len(av.get(99.93, [])) == 4, \
         f"avoidance 99.93 must align 4-way (primary x2, SecurityWeek, TSN), got {av}"

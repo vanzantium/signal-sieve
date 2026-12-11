@@ -77,7 +77,14 @@ class Handoff(unittest.TestCase):
 
     def test_calendar_word_is_not_byline(self):
         self.assertIsNone(_byline_name("Complete by December 1."))
-        self.assertEqual(_byline_name("Complete by December 1. By May Chen"),"May")
+        # Gaps build 2026-12-08 (run-39 gap 7): the byline is the
+        # FULL name — "By May Chen" reads as "May Chen", not the
+        # first token "May" the single-word "by X" construction used
+        # to capture.
+        # Gaps build 2026-12-10 (run-40/41 byline fix): a byline
+        # construction is line-anchored now, so the input puts "By
+        # May Chen" at a line start — the real feed shape.
+        self.assertEqual(_byline_name("Complete by December 1.\nBy May Chen"),"May Chen")
 
     def test_bare_month_byline_line_is_not_byline(self):
         # RC6: bare month alone on the byline line, body text following

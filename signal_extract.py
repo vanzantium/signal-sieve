@@ -201,14 +201,28 @@ def detect_genre(text: str, url: str = "") -> str:
     fin_terms = _FIN_TERMS.findall(text)
     fin_term_hits = len(fin_terms)
     fin_num_hits  = len(_FIN_NUMERIC.findall(text))
+    # Gaps build 2026-12-10 (run-40 genre): genuine market
+    # vocabulary, for the investment-strategy gate below and the
+    # snapshot fallback after it — the same distinct-terms rule the
+    # snapshot fallback already uses (excluding "index"/"indices"/
+    # "options", which are false friends in model-release prose).
+    market_terms = {t.lower() for t in fin_terms
+                    if t.lower() not in ("index", "indices", "options")}
 
     # Phase 1.6: financial genre sub-classification
     # Check allocation-heavy text first (investment strategy) — must come before
     # the generic financial_market_snapshot fallback so BlackRock-style
     # commentary isn't mis-classified as a brokerage snapshot.
+    # Gaps build 2026-12-10 (run-40 genre): the branch used to fire
+    # on dollar amounts alone — a pricing analysis with zero
+    # financial terms ($0.034, $0.2016 product prices) and three
+    # "upgrade" hits (a product-feature upgrade, not an analyst
+    # upgrade) read as investment_strategy_commentary. It now
+    # requires >= 2 DISTINCT genuine market terms, so $ amounts
+    # plus a product word can no longer mint a strategy genre.
     if (fin_term_hits >= 2 or fin_num_hits >= 2):
         alloc_hits  = len(_ALLOCATION_TERMS.findall(text))
-        if alloc_hits >= 3:
+        if alloc_hits >= 3 and len(market_terms) >= 2:
             return "investment_strategy_commentary"
 
         macro_hits  = len(_MACRO_INDICATORS.findall(text))
@@ -232,8 +246,9 @@ def detect_genre(text: str, url: str = "") -> str:
     # market word is not breadth. A snapshot needs at least two
     # distinct market terms beyond "index"/"options" (prices,
     # tickers, market moves), not just repetition.
-    snapshot_terms = {t.lower() for t in fin_terms
-                      if t.lower() not in ("index", "indices", "options")}
+    # Gaps build 2026-12-10 (run-40 genre): market_terms is computed
+    # once above and shared with the investment-strategy gate.
+    snapshot_terms = market_terms
     if fin_term_hits >= 4 and fin_num_hits >= 3 and len(snapshot_terms) >= 2:
         return "financial_market_snapshot"
 
@@ -858,9 +873,19 @@ def _is_key_signal_generic(sent: str) -> bool:
     B1): "Both models scored 76.4", "79.55 on BFCL v4 leads its
     row", "65.72, the highest figure in that row" are scores, not
     stray numbers, because a metric cue anchors them.
+    Gaps build 2026-12-10 (run-41 gap: dev.to 0 key signals):
+    the spelled-out forms of units already recognised were
+    invisible — "50 percent faster" (not "50%") and "100 trillion
+    tokens" (trillion was missing from the magnitude list) left
+    the doc's one attributed numeric sentence unminted. "percent"
+    is the same unit as "%", "trillion" the same magnitude class
+    as billion — no new number class is admitted, and bare
+    integers ("200 foundation models", "December 9") still do
+    not qualify: a bare count with no unit or metric cue is not
+    specific enough to be a signal.
     """
     has_number = bool(re.search(
-        r"\$\d+|\b\d+(?:\.\d+)?(?:\s*(?:%|million|billion|thousand|bps|M\b|B\b|K\b|T\b))",
+        r"\$\d+|\b\d+(?:\.\d+)?(?:\s*(?:%|percent|million|billion|trillion|thousand|bps|M\b|B\b|K\b|T\b))",
         sent, re.I,
     ))
     has_attr = bool(re.search(

@@ -254,6 +254,16 @@ _GENERIC_BENCHMARK_PHRASES = (
     "POLLUX",
     "HLE-with-tools",
     "AA-LCR",
+    # Gaps build 2026-12-08 (run-39 gap 11): the ASR benchmarks.
+    # Without them the Arabic 19.96% and the CHiME-6 13.26% both mint
+    # as bench-less "score" and pool into one needs-source-
+    # clarification group (spread 6.7) — the same false pooling the
+    # run-17 SWE-bench entry was added to stop. FLEURS keys the
+    # 2.99% average (which the new WER cue now mints) and the 0.3pp
+    # gap's context.
+    "CHiME-6",
+    "Open Universal Arabic ASR Leaderboard",
+    "FLEURS",
 )
 _GENERIC_BENCHMARK_PHRASE_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(p) for p in _GENERIC_BENCHMARK_PHRASES) + r")\b",
@@ -1302,6 +1312,29 @@ _YEAR_RE = re.compile(
     r"\b(?:in|from|by|during|starting|effective|early|late|mid)[\s\-]+(20\d{2})\b",
     re.I,
 )
+# Gaps build 2026-12-06 (G9c, Dec 6 run 37): a month-year date
+# ("January 2027", "Jan 2027") — a release month is a real claim, and
+# the Dec 6 weights date appears in four docs yet never minted: only
+# full dates and bare years minted. Key "YYYY-MM", kind "month".
+_DATE_MONTH_YEAR_RE = re.compile(
+    r"\b(" + _MONTH_ALT + r")\s+(\d{4})\b",
+    re.I,
+)
+# Gaps build 2026-12-08 (run-39 gap 4): numeric month-year
+# ("Cohere Transcribe (03-2026)") — a release month in MM-YYYY
+# form. Zero-padded month only: a bare "3-2026" could be a range.
+_DATE_NUM_MONTH_YEAR_RE = re.compile(r"\b(0[1-9]|1[0-2])-(\d{4})\b")
+# Gaps build 2026-12-10 (run-40/41 gaps 2/1): a month-day date
+# ("December 15", "Oct. 9") — an event day with no year stated.
+# Key "MM-DD", kind "month-day". The year is deliberately NOT
+# inferred: a month-day claim is a day, and the reader can see
+# which year the story sits in. Runs on the masked text (after
+# full dates are masked), so "October 8, 2026" never re-mints as
+# a month-day 10-08 — the full date owns that day.
+_DATE_MONTH_DAY_RE = re.compile(
+    r"\b(" + _MONTH_ALT + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
+    re.I,
+)
 
 
 def _date_role(text: str, start: int, end: int) -> str:
@@ -2013,6 +2046,95 @@ def extract_date_claims(text: str) -> List[Dict]:
             "date_roles": [role],
         })
     masked_text = "".join(masked)
+    # Gaps build 2026-12-06 (G9c): month-year dates, on the masked
+    # text so a full date's month never re-mints ("3 December 2026"
+    # is masked above, so "December 2026" inside it cannot match).
+    # The span is masked too, so the year pass below cannot re-read
+    # the month's year as a bare-year claim — same rule as full dates.
+    for m in _DATE_MONTH_YEAR_RE.finditer(masked_text):
+        month = _MONTHS[m.group(1).lower().rstrip(".")]
+        year = int(m.group(2))
+        key = f"{year:04d}-{month:02d}"
+        role = _date_role(text, m.start(), m.end())
+        if key in seen:
+            for c in claims:
+                if c["date_key"] == key and role not in c.get("date_roles", []):
+                    c.setdefault("date_roles", []).append(role)
+            continue
+        seen.add(key)
+        for i in range(m.start(), m.end()):
+            masked[i] = " "
+        claims.append({
+            "date_key":   key,
+            "date_label": key,
+            "kind":       "month",
+            "raw":        m.group(0).strip(),
+            "context":    text[max(0, m.start() - 40):m.end() + 40].strip()[:120],
+            "date_role":  role,
+            "date_roles": [role],
+        })
+    masked_text = "".join(masked)
+    # Gaps build 2026-12-08 (run-39 gap 4): numeric month-year
+    # ("Cohere Transcribe (03-2026)") — a release month in MM-YYYY
+    # form, the same month claim as the named form above, same key
+    # shape, same masking so the year pass below cannot re-read the
+    # month's year as a bare-year claim.
+    for m in _DATE_NUM_MONTH_YEAR_RE.finditer(masked_text):
+        month = int(m.group(1))
+        year = int(m.group(2))
+        key = f"{year:04d}-{month:02d}"
+        role = _date_role(text, m.start(), m.end())
+        if key in seen:
+            for c in claims:
+                if c["date_key"] == key and role not in c.get("date_roles", []):
+                    c.setdefault("date_roles", []).append(role)
+            continue
+        seen.add(key)
+        for i in range(m.start(), m.end()):
+            masked[i] = " "
+        claims.append({
+            "date_key":   key,
+            "date_label": key,
+            "kind":       "month",
+            "raw":        m.group(0).strip(),
+            "context":    text[max(0, m.start() - 40):m.end() + 40].strip()[:120],
+            "date_role":  role,
+            "date_roles": [role],
+        })
+    masked_text = "".join(masked)
+    # Gaps build 2026-12-10 (run-40/41 gaps 2/1): month-day dates
+    # ("December 15", "Oct. 9") — an event day with no year stated.
+    # Key "MM-DD", kind "month-day". Runs on the masked text, so a
+    # full date's day never re-mints, and the span is masked so the
+    # year pass below cannot re-read anything inside it. The day is
+    # validated (1–31); a month-day that duplicates a full date's
+    # month-day in the same doc is the same day, not a second claim
+    # — the dedup below keeps the full date's claim.
+    for m in _DATE_MONTH_DAY_RE.finditer(masked_text):
+        month = _MONTHS[m.group(1).lower().rstrip(".")]
+        day = int(m.group(2))
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            continue
+        key = f"{month:02d}-{day:02d}"
+        role = _date_role(text, m.start(), m.end())
+        if key in seen:
+            for c in claims:
+                if c["date_key"] == key and role not in c.get("date_roles", []):
+                    c.setdefault("date_roles", []).append(role)
+            continue
+        seen.add(key)
+        for i in range(m.start(), m.end()):
+            masked[i] = " "
+        claims.append({
+            "date_key":   key,
+            "date_label": key,
+            "kind":       "month-day",
+            "raw":        m.group(0).strip(),
+            "context":    text[max(0, m.start() - 40):m.end() + 40].strip()[:120],
+            "date_role":  role,
+            "date_roles": [role],
+        })
+    masked_text = "".join(masked)
     for m in _YEAR_RE.finditer(masked_text):
         key = m.group(1)
         if key in seen:
@@ -2049,7 +2171,11 @@ def _timeline_expressions(text: str) -> List[Dict]:
     for c in extract_date_claims(text):
         exprs.append({
             "expression": c["date_label"],
-            "precision": "exact" if c["kind"] == "date" else "year_only",
+            # Gaps build 2026-12-06 (G9c): month precision is its own
+            # tier — "January 2027" is not a year-only claim.
+            "precision": ("exact" if c["kind"] == "date"
+                          else "month_only" if c["kind"] == "month"
+                          else "year_only"),
             "raw": c["raw"],
         })
     for m in _VAGUE_TIMING_RE.finditer(text):
@@ -2248,6 +2374,24 @@ def extract_numeric_claims(
             dropped.append(dict(entity_key=key, entity_label=label, raw_value=raw_val.strip(),
                                 reason="exchange named as a listing venue"))
             return
+        # Gaps build 2026-12-10 (run-41 gap 3): an index NAME is not
+        # a value — "Nasdaq-100" mints a nasdaq claim of 100.0, "S&P
+        # 500" a 500.0, "Russell 2000" a 2000.0, from the number
+        # inside the name. Same class as the venue guard above: the
+        # number belongs to the name, not to a measurement. A real
+        # index level of exactly 100/500/2000 with the name in the
+        # context is not a plausible reading (the indices trade in
+        # the thousands), so the drop is safe.
+        _INDEX_NAME_NUMBERS = {"nasdaq": (100.0, r"\bNasdaq-100\b"),
+                               "sp500": (500.0, r"\bS&P 500\b"),
+                               "russell2000": (2000.0, r"\bRussell 2000\b")}
+        if key in _INDEX_NAME_NUMBERS:
+            _idx_val, _idx_re = _INDEX_NAME_NUMBERS[key]
+            if numeric == _idx_val and re.search(_idx_re, context):
+                dropped.append(dict(entity_key=key, entity_label=label,
+                                    raw_value=raw_val.strip(),
+                                    reason="index name, not a value"))
+                return
         # Market-context gate (v1.8.1, gap 3): a market entity with no
         # positive market context anywhere in the document is not a
         # claim at all. Record the drop for the caller to audit.
@@ -3110,6 +3254,29 @@ def extract_numeric_claims(
 #     primary's) is the same claim. Two different NAMED benchmarks in
 #     one group is a benchmark mismatch instead (see compare_documents).
 _GENERIC_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+# Rejoin a month abbreviation only before a day on the same line.
+_MONTH_ABBR_END_RE = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.$", re.I)
+_MONTH_ABBR_DAY_START_RE = re.compile(r"(?:0?[1-9]|[12]\d|3[01])(?!\w|\.\d)")
+
+
+def _generic_split_sentences(text: str) -> List[str]:
+    """Preserve abbreviated dates without merging ordinary sentence/line breaks."""
+    out: List[str] = []
+    for line in text.splitlines():
+        line_parts: List[str] = []
+        for part in _GENERIC_SENT_SPLIT_RE.split(line):
+            part = part.strip()
+            if not part:
+                continue
+            if (line_parts and _MONTH_ABBR_END_RE.search(line_parts[-1])
+                    and _MONTH_ABBR_DAY_START_RE.match(part)):
+                line_parts[-1] += " " + part
+            else:
+                line_parts.append(part)
+        out.extend(line_parts)
+    return out
+
 # v1.8.8 r2: a feed-header label line ("Source: ...", "Published:
 # ...", "Fetched: ...", "URL: ...") is a label, not a sentence — the
 # InfoWorld header's "62%" minted as a bench=infoworld claim (run-17
@@ -3132,8 +3299,14 @@ _GENERIC_DIGIT_RE = re.compile(
     # fails. "1,724", "2.8", "48.5", "0.30" all match. "trillion"
     # joins million/billion/thousand as a magnitude suffix (v1.8.7:
     # "$2 trillion" is $2,000,000,000,000, not $2).
+    # Gaps build 2026-12-06 (G10, Dec 5/6 runs): the WORD form
+    # "percent" / "per cent" is a percent suffix too — "3 percent
+    # relative error" used to mint as a bare count 3.0 under metric
+    # "score". The \b after "percent" keeps "percentage" out: "3
+    # percentage points" is a percentage-point gap, not a plain
+    # percent, and must keep its existing handling.
     r"([$£€]?)(\d(?:[\d,]*\d)?(?:\.\d+)?)"
-    r"(\s*(?:%|million|billion|trillion|thousand))?"
+    r"(\s*(?:%|percent\b|per\s+cent\b|million|billion|trillion|thousand))?"
 )
 _GENERIC_NUMBER_WORDS = {
     "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
@@ -3202,7 +3375,28 @@ _GENERIC_METRIC_CUES = [
     (re.compile(r"\bfindings?\b", re.I), "findings"),
     (re.compile(r"\brefus\w*\b", re.I), "refusal"),
     (re.compile(r"\bcomplet\w*\b", re.I), "completion"),
-    (re.compile(r"\bscores?\b|\bscored\b|\bachiev\w*\b|\breached\b", re.I), "score"),
+    # Gaps build 2026-12-06 (G6a, Dec 6 run 37): "reaches" is the
+    # present tense of "reached" — the paper's "fine-tuning Crashtral
+    # reaches 3% relative error" minted nothing because only the past
+    # tense was a cue, while "achieves" already covers both tenses
+    # via \w*. "accurate" joins the same cue: "2.7 percent more
+    # accurate" is an accuracy claim, and accuracy language is score
+    # language. (The >= 1e6 guard below still keeps billion-scale
+    # magnitudes from reading as scores.)
+    (re.compile(r"\bscores?\b|\bscored\b|\bachiev\w*\b|\breach\w*\b|\baccurat\w*\b", re.I), "score"),
+    # Subject-attribution build 2026-12-08 (Arch's brief): a word
+    # error rate is its own family, distinct from a generic score —
+    # a WER 4.39 and a generic score 4.39 for the same owner are
+    # different claims and must not share a key. (Dec 8 build keyed
+    # both as "score".) The bare "WER" is uppercase-only so lowercase
+    # prose never fires it.
+    (re.compile(r"\bword error rates?\b", re.I), "word error rate"),
+    (re.compile(r"\bWER\b"), "word error rate"),
+    # Gaps build 2026-12-10 (run-40 gap 2): an Elo rating is a score
+    # ("1,072 Elo for Nano Banana 3") — without a cue the thousands
+    # separator parses fine but the figure never mints at all.
+    # Case-sensitive: lowercase "elo" is not the rating.
+    (re.compile(r"\bElo\b"), "score"),
     # v1.8.7: "mean rewards", "performance", "graded criteria" name a
     # score just as "score" does — a bare decimal under one of these
     # cues is a measurement, not a task count.
@@ -3217,6 +3411,14 @@ _GENERIC_METRIC_CUES = [
     (re.compile(r"\bblocks?\b", re.I), "blocks"),
     (re.compile(r"\bsubagents?\b|\bagents?\b", re.I), "agents"),
     (re.compile(r"\bsessions?\b", re.I), "sessions"),
+    # Gaps build 2026-12-10 (run-41 gap 2): headline count nouns —
+    # "100 million seats", "over 200 models", "300+ connectors",
+    # "1 billion people using our Gemini app". "people" reads as
+    # users: a count of people using a product is a user count.
+    (re.compile(r"\bseats?\b", re.I), "seats"),
+    (re.compile(r"\bmodels?\b", re.I), "models"),
+    (re.compile(r"\bconnectors?\b", re.I), "connectors"),
+    (re.compile(r"\busers?\b|\bpeople\b", re.I), "users"),
     (re.compile(r"\bretention\b", re.I), "retention"),
     # "48.5% on ExploitGym": a number followed by "on <Benchmark>" is
     # a score on that benchmark. RC11 (run-30 gap 2): the name may be
@@ -3272,8 +3474,14 @@ _GENERIC_FAMILY_LABELS = {
     "size": "size", "duration": "duration",
     "parameters": "parameters", "layers": "layers", "context": "context",
     "perplexity": "perplexity",
+    # Subject-attribution build 2026-12-08: word error rate is its
+    # own family (see the metric cues); it labels as itself.
+    "word error rate": "word error rate",
     # RC11 (run-27 gap 1): latency.
     "latency": "latency",
+    # Gaps build 2026-12-10 (run-41 gap 2): headline count families.
+    "seats": "seats", "models": "models", "connectors": "connectors",
+    "users": "users", "share": "share", "resolution": "resolution",
 }
 # Count-noun families (v1.8.7): a non-integer bare decimal (0.838,
 # 61.82) is a measurement, never a count of these — the decimal guard
@@ -3285,7 +3493,34 @@ _GENERIC_COUNT_NOUN_FAMILIES = {
     "vulnerabilities", "patches", "grants", "candidates", "targets",
     "facts", "tokens", "blocks", "agents", "sessions", "breaking changes",
     "code", "parameters", "layers", "context",
+    # Gaps build 2026-12-10 (run-41 gap 2): headline count families —
+    # a bare decimal never takes them (the decimal guard in
+    # _generic_metric skips count-noun families for non-integers).
+    "seats", "models", "connectors", "users", "resolution",
+    # Gaps build 2026-12-06 (G9b): "simulations" is a count-noun
+    # family — a bare decimal never takes it (the decimal guard in
+    # _generic_metric skips count-noun families for non-integers), and
+    # the explicit immediate-noun rule above owns the minting.
+    "simulations",
 }
+# Gaps build 2026-12-10 (Fix 1): the languages a word error rate
+# can be measured in. A WER is always on a language — an English
+# 5.22% and an Arabic 19.96% are different claims even when they
+# share a benchmark and an owner. The list is the major languages
+# an ASR leaderboard names; a sentence naming two distinct ones is
+# ambiguous and leaves the marker off (the marker computation
+# collapses Mandarin/Cantonese over Chinese first).
+_GENERIC_LANGUAGE_RE = re.compile(
+    r"\b(english|arabic|spanish|french|german|italian|portuguese|"
+    r"dutch|russian|polish|ukrainian|turkish|japanese|chinese|"
+    r"mandarin|cantonese|korean|hindi|bengali|vietnamese|thai|"
+    r"indonesian|malay|swedish|norwegian|danish|finnish|greek|"
+    r"hebrew|persian|urdu|punjabi|tamil|telugu|marathi|gujarati|"
+    r"romanian|czech|hungarian|serbian|croatian|slovak|slovenian|"
+    r"estonian|latvian|lithuanian|bulgarian|albanian|armenian|"
+    r"georgian|kazakh|uzbek|mongolian|nepali|khmer|lao|burmese|"
+    r"amharic|swahili|yoruba|igbo|hausa|zulu|xhosa|afrikaans|"
+    r"icelandic|irish|welsh|basque|catalan|galician)\b", re.I)
 # A month-day date ("April 7", "November 6", "Nov. 9") is a date, never
 # a claim value (v1.8.7: the 7 in "April 7" must never become a
 # critical-findings count, and the 6 in "November 6" never a component
@@ -3317,6 +3552,14 @@ _GENERIC_DENOM_RE = re.compile(
     # and splits one denominator into two different keys.
     r"\b(?:per|out of|of)\s+([A-Za-z][\w\-]{0,20}(?:\s+[A-Za-z][\w\-]{0,20})?)"
 )
+# Gaps build 2026-12-06 (G5): first words of a hedge/qualifier phrase
+# ("roughly", "about", "more than", "up to", ...) are never a
+# denominator noun — "of roughly" is not a denominator.
+_DENOM_HEDGE_WORDS = frozenset({
+    "about", "approximately", "around", "roughly", "nearly", "almost",
+    "up", "more", "over", "at", "just", "below", "under", "less",
+    "fewer", "no", "above",
+})
 _GENERIC_QUALIFIER_RE = re.compile(
     r"\b(about|approximately|around|roughly|nearly|almost|up to|more than"
     r"|over|at least|just over|just under"
@@ -3581,6 +3824,13 @@ _GENERIC_BENCH_ORG_STOPLIST = {
     # them "for DeepSeek" attaches a score to bench=deepseek and
     # "GigaChat" reads as a benchmark, pooling unrelated scores.
     "deepseek", "gigachat",
+    # Gaps build 2026-12-10 (Fix 1, second half): ElevenLabs is a
+    # vendor/model name, not a benchmark — without it the run-39
+    # primary's "with a WER of 5.22%" minted as an ElevenLabs score
+    # (the harness rule counted one bench slug before the number),
+    # so the 5.22% WER alignment never formed even after the
+    # lang/setting split. Same precedent as DeepSeek/GigaChat.
+    "elevenlabs",
     # v1.8.8 r2: a qualifier, not a benchmark ("SWE-bench Verified",
     # "OSWorld-Verified") — left in the named set it defeats the
     # exactly-one rule and blocks the real benchmark attaching.
@@ -3834,7 +4084,7 @@ _GENERIC_MAGNITUDE_COUNT_NOUNS = {
     "words", "character", "characters", "byte", "bytes", "call",
     "calls", "request", "requests", "session", "sessions",
     "conversation", "conversations", "message", "messages", "image",
-    "images", "video", "videos", "page", "pages", "search", "searches",
+    "images", "output", "outputs", "video", "videos", "page", "pages", "search", "searches",
     "query", "queries", "device", "devices", "sensor", "sensors",
     "signal", "signals", "finding", "findings", "vulnerability",
     "vulnerabilities", "exploit", "exploits", "flag", "flags", "test",
@@ -3843,6 +4093,29 @@ _GENERIC_MAGNITUDE_COUNT_NOUNS = {
     "modules", "component", "components", "feature", "features",
     "candidate", "candidates", "target", "targets", "context",
     "views", "downloads", "nodes", "prompts", "completions",
+    # Gaps build 2026-12-06 (G9a): "simulation"/"simulations" is a
+    # count noun for the magnitude-letter rule ("55k simulations",
+    # "40k full-vehicle simulations").
+    "simulation", "simulations",
+}
+# Gaps build 2026-12-10: the nouns a number can count, used by the
+# count-noun guard in _generic_metric — the FIRST of these after a
+# number is what that number counts, so a distant agents/models/
+# seats/connectors/users cue must not claim it. The magnitude count
+# nouns plus the few nouns a count noun can be mistaken for
+# ("plugin", "technique") and the count-noun families themselves.
+_GENERIC_COUNT_NOUN_SKIP_SET = _GENERIC_MAGNITUDE_COUNT_NOUNS | {
+    "model", "plugin", "plugins", "technique", "techniques",
+    "seat", "seats", "connector", "connectors",
+    # Gaps build 2026-12-10 (run-39 follow-on): "14 languages" and
+    # "six long-form English datasets" were minting as models claims
+    # because the models cue sat earlier in the sentence and neither
+    # "languages" nor "datasets" was in the set — the first count
+    # noun after the number is what the number counts, so both
+    # belong here. A number that counts models keeps its cue: the
+    # guard stops at the FIRST count noun, and "models" is the
+    # cue's own noun.
+    "language", "languages", "dataset", "datasets",
 }
 # Modifiers that may sit between a magnitude letter and its count
 # noun ("17B active parameters", "280B total parameters"), plus the
@@ -3882,6 +4155,21 @@ def _generic_is_size_descriptor(sentence: str, num_start: int, noun: str) -> boo
                  before, re.I):
         return True
     return False
+
+
+def _generic_is_context_count(sentence: str, start: int, end: int) -> bool:
+    """Exclude evaluation-set size and observation windows from generic metrics."""
+    before, after = sentence[max(0, start - 35):start], sentence[end:]
+    if re.match(r"-datasets?\b", after, re.I):
+        return True
+    if (re.search(r"\b(?:across|on|over|from)\s+(?:the\s+)?$", before, re.I)
+            and re.match(r"\s+(?:(?:[\w-]+)\s+){0,3}(?:datasets?|test sets?)\b",
+                         after, re.I)
+            and re.search(r"\b(?:WER|word error rates?|scores?|scored|accuracy)\b", sentence, re.I)):
+        return True
+    return bool(re.search(r"\b(?:first|last)\s+$", before, re.I)
+                and re.match(r"\s+(?:full\s+)?(?:days?|weeks?|months?|hours?)\b",
+                             after, re.I))
 
 
 def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
@@ -4050,9 +4338,11 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
             after_words = re.findall(r"[A-Za-z]+", sentence[end:end + 40])[:3]
             if "questions" in [w.lower() for w in after_words]:
                 continue
+        if not currency and not suffix and _generic_is_context_count(sentence, start, end):
+            continue
         if re.search(r"https?://\S*$", sentence[:start]):
             continue
-        if suffix == "%":
+        if suffix == "%" or suffix.lower() in ("percent", "per cent"):
             unit = "percent"
         elif suffix:
             value *= {"million": 1e6, "billion": 1e9, "trillion": 1e12,
@@ -4093,13 +4383,18 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
         # glued percentage the mapped pass does not already cover
         # (run-17 gap 4: Chartography 89.0%, OSWorld 81.8%).
         if after.isalpha() and suffix != "%":
-            if currency and after in "BMKT":
-                value *= {"B": 1e9, "M": 1e6, "K": 1e3, "T": 1e12}[after]
+            if currency and after.upper() in "BMKT":
+                value *= {"B": 1e9, "M": 1e6, "K": 1e3, "T": 1e12}[after.upper()]
                 end += 1
-            elif not currency and after in "BMKT":
+            elif not currency and after.upper() in "BMKT":
                 # v1.8.7: a magnitude letter on a non-currency number
                 # followed by a count noun ("420M tokens", "2B
                 # parameters") is a magnitude, not a version fragment.
+                # Gaps build 2026-12-06 (G9a): the letter is
+                # case-insensitive — "55k simulations", "40k", "420m
+                # tokens" are the same magnitudes in lowercase, and
+                # the Dec 6 paper writes them that way. "5x" (not in
+                # BMKT) and "570s" stay excluded.
                 # v1.8.10 (RC10, run-25 gap 6): "T" (trillion) joins
                 # B/M/K, and the next word may sit after a hyphen
                 # ("1M-token" — the word after "M" is "-token").
@@ -4111,6 +4406,8 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                 # parameters", "280B total parameters", "8B activated
                 # per token"); any other word ends the phrase.
                 _words = re.findall(r"[A-Za-z]+", sentence[end + 1:end + 41])
+                _word_spans = [(m.start(), m.end())
+                               for m in re.finditer(r"[A-Za-z]+", sentence[end + 1:end + 41])]
                 _mint = False
                 _magnitude_noun = ""
                 # RC11 maintenance (Dec 4, 2026; B2 controls): a
@@ -4121,8 +4418,39 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                 # still mints. A size descriptor must not be
                 # rescued by the fallbacks below either.
                 _size_descriptor = False
-                for _w in _words[:3]:
+                _wi = 0
+                _conj = 0
+                while _wi < min(3 + _conj, len(_words)):
+                    _w = _words[_wi]
                     _lw = _w.lower()
+                    # Gaps build 2026-12-10 (run-40 gap 2): a
+                    # conjunction shares the count noun — "1K and 2K
+                    # images" names one noun for two magnitudes, and
+                    # the "and" used to end the scan, so the first
+                    # magnitude never minted. "and" followed by a lone
+                    # magnitude letter (the next number's letter) is
+                    # skipped as a pair; the window widens by one
+                    # for the pair, so the scan still covers three
+                    # content words. "and" alone is not a noun.
+                    if _lw == "and" and _wi + 1 < len(_words) \
+                            and len(_words[_wi + 1]) == 1 \
+                            and _words[_wi + 1].upper() in "BMKT":
+                        _wi += 2
+                        _conj += 1
+                        continue
+                    # Gaps build 2026-12-06 (G9a): a word joined by a
+                    # hyphen to the next word ("full-vehicle") is a
+                    # compound part, not the count — skip it and keep
+                    # looking, same rule as the ", which counts"
+                    # fallback below ("multi-token-prediction" — the
+                    # "token" there is not a token count).
+                    if sentence[end + 1 + _word_spans[_wi][1]:
+                                end + 1 + _word_spans[_wi][1] + 1] == "-" or \
+                            (_word_spans[_wi][0] > 0 and sentence[
+                                end + _word_spans[_wi][0]:
+                                end + 1 + _word_spans[_wi][0]] == "-"):
+                        _wi += 1
+                        continue
                     if _lw in _GENERIC_MAGNITUDE_COUNT_NOUNS:
                         if _generic_is_size_descriptor(sentence, start, _lw):
                             _size_descriptor = True
@@ -4131,6 +4459,7 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                         _magnitude_noun = _lw
                         break
                     if _lw in _GENERIC_MAGNITUDE_MODIFIERS or _lw == "per":
+                        _wi += 1
                         continue
                     break
                 if not _mint and not _size_descriptor:
@@ -4176,8 +4505,55 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                         if _lm and _lm.group(1).lower() in _GENERIC_MAGNITUDE_COUNT_NOUNS:
                             _mint = True
                             _magnitude_noun = _lm.group(1).lower()
+                # Gaps build 2026-12-10 (run-40 gap 2): a K magnitude
+                # whose noun is "image"/"images" or "output"/
+                # "outputs" is a RESOLUTION, not a count — "native
+                # 1K and 2K outputs", "generate 1K and 2K images",
+                # "one 1K output", "price per 1K image", "one flat
+                # 2K image" are all output resolutions, and the
+                # secondaries only align when the family is the
+                # same. The mapping is unconditional for K + an
+                # image/output noun: the Decoded's pricing sentences
+                # carry no generation verb at all ("price per 1K
+                # image"), so a cue gate missed most of them.
+                # Residual risk, recorded: a dataset count written
+                # "2K images" would read as a resolution — the
+                # K-letter form for a count is rarer than the
+                # resolution reading in model news, and no feed in
+                # runs 40/41 uses it that way. A bare K with no noun
+                # at all mints as a resolution too when the sentence
+                # carries a generation cue ("upscale them to 4K and
+                # 8K"). An "example" noun ("four-layer 2K example")
+                # maps to resolution when the sentence has an image
+                # cue — the example is an example AT 2K, not a count
+                # of examples.
+                if not _mint and not _size_descriptor and after.upper() == "K" \
+                        and re.search(r"\b(?:generat\w*|upscal\w*|render\w*|"
+                                      r"resolution|native|export\w*|launch\w*)\b",
+                                      sentence, re.I):
+                    _mint = True
+                    _magnitude_noun = "resolution"
+                if _mint and after.upper() == "K" and _magnitude_noun in (
+                        "image", "images", "output", "outputs", "example"):
+                    # A named collection containing N images is a count,
+                    # not the resolution of an individual image.
+                    _collection_count = (
+                        _magnitude_noun in ("image", "images")
+                        and re.search(r"\b(?:dataset|corpus|collection)(?:\s+of|\s+contains|"
+                                      r"\s+includes|\s+comprises|\s+with)\s+(?:about\s+|over\s+)?$",
+                                      sentence[max(0, start - 50):start], re.I)
+                    )
+                    if not _collection_count:
+                        _magnitude_noun = "resolution"
+                    else:
+                        _magnitude_noun = "images"
+                if _mint and after.upper() == "K" and _magnitude_noun == "examples" \
+                        and re.search(r"\b(?:image\w*|output\w*|generat\w*|"
+                                      r"upscal\w*|render\w*|resolution|native|"
+                                      r"export\w*|launch\w*)\b", sentence, re.I):
+                    _magnitude_noun = "resolution"
                 if _mint:
-                    value *= {"B": 1e9, "M": 1e6, "K": 1e3, "T": 1e12}[after]
+                    value *= {"B": 1e9, "M": 1e6, "K": 1e3, "T": 1e12}[after.upper()]
                     end += 1
                 else:
                     continue
@@ -4200,6 +4576,8 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
         if value is None:
             continue
         start, end = m.start(), m.end()
+        if _generic_is_context_count(sentence, start, end):
+            continue
         # A hyphenated fraction ("three-quarters", "two-thirds") is a
         # proportion, not a count of three — skip.
         if re.match(r"-(?:quarters?|thirds?|halves|half)\b", sentence[end:], re.I):
@@ -4219,9 +4597,17 @@ def _generic_numbers_in(sentence: str, prev_sentence: str = "") -> List[Dict]:
                 and not re.match(r"-\s*days?\s+(?:data\s+)?retention\b",
                                  sentence[end:], re.I):
             continue
+        # Gaps build 2026-12-06 (G10): the word form "percent" /
+        # "per cent" after a number word is a percent unit too —
+        # "three percent" is 3.0 percent, not a bare count of three.
+        _pct = re.match(r"\s+(?:percent|per\s+cent)\b", sentence[end:], re.I)
+        _unit = "count"
+        if _pct:
+            _unit = "percent"
+            end += len(_pct.group(0))
         numbers.append({
             "start": start, "end": end, "value": float(value),
-            "raw": m.group(1), "unit": "count", "currency": "",
+            "raw": sentence[start:end].strip(), "unit": _unit, "currency": "",
         })
     numbers.sort(key=lambda n: n["start"])
     return numbers
@@ -4247,6 +4633,12 @@ _GENERIC_SUBJECT_STOPLIST = {
     # without it the primary's "FCL v4 (73.28%)" mints subject "fcl"
     # and the rival's "73.12% for DeepSeek" mints subject "bfcl".
     "bfcl", "fcl",
+    # Subject-attribution build 2026-12-08 (Arch's brief, guard G1):
+    # metric words are not owners. "WER" matched the all-caps
+    # product path and became the subject of the run-39 WER figures
+    # (4.39% / 2.55% / 13.26% / 11.99% all minted subject "wer").
+    # "ASR" is the same class: a field word, not a system.
+    "wer", "cer", "asr",
 }
 
 
@@ -4254,7 +4646,566 @@ def _generic_subject_ok(display: str) -> bool:
     """True when a candidate subject token is a measured system, not
     a benchmark base, a size unit, or a header label."""
     base = display.split()[0].split("-")[0].split(".")[0].lower()
-    return base not in _GENERIC_SUBJECT_STOPLIST
+    if base in _GENERIC_SUBJECT_STOPLIST:
+        return False
+    # Subject-attribution build 2026-12-08 (guard G-version): a
+    # versioned name ("ASR-1.0") is a version number, not a system —
+    # the run-39 "almost 7 percentage point improvement over Cohere
+    # Transcribe" minted subject "asr-1-0" from the competitor
+    # "Ishiki-ASR-1.0" named in the same sentence.
+    if re.fullmatch(r"[A-Z]{2,}-\d+(?:\.\d+)?", display.split()[0]):
+        return False
+    return True
+
+
+# Subject-attribution build 2026-12-08: "word error rate" is a score
+# for every purpose except identity — a WER figure is still a
+# measurement on its benchmark (headline arms, bench index, rank,
+# revision, prior-benchmark carry), it just never shares a key with
+# a generic score.
+_SCORE_FAMILIES = ("score", "word error rate")
+
+
+# Delta families have no single owner by nature — a relative
+# improvement ("14% lower than the best baseline") and a
+# percentage-point gap ("within 0.3 points of X") describe a
+# comparison between figures, not one system's measurement. An
+# unclear owner is normal for them, never a reason to withhold the
+# figure from comparison (the Dec 6 comparative-percents test pins
+# relative improvements sharing across docs). The owner-unclear
+# partition applies only to the other families.
+_DELTA_FAMILIES = frozenset({"relative improvement", "percentage-point gap"})
+
+
+def _owner_partition_applies(claim):
+    """Whether an owner-unclear generic claim is withheld from
+    comparison by the owner-unclear partition. The partition applies
+    only to claims where the number is a property OF a system
+    (a score, a WER, a speed, a price, a parameter count) — there
+    an unclear owner is a real abstention. It does NOT apply to:
+    * Deltas — a relative % change or a percentage-point gap
+      describes a comparison, not one system's measurement. Detect
+      it by the family OR the rel_direction flag: the P2
+      speed/memory deltas carry family "speed"/"memory" with
+      rel_direction set, and the Fix 3 tokens delta carries family
+      "tokens" the same way — the family alone never sees them.
+    * Count-noun families — 26 modules, 1,829 CVEs, six
+      benchmarks: the figure counts things, not a system, so
+      "unstated" is its complete identity. The system-property
+      counts are the exception: a parameter / layer / context /
+      size count IS a system's property ("450M parameters"), so an
+      unclear owner there is a real abstention and the partition
+      applies."""
+    if claim.get("metric", "") in _DELTA_FAMILIES or claim.get("rel_direction"):
+        return False
+    if claim.get("metric", "") in _GENERIC_COUNT_NOUN_FAMILIES - {
+            "parameters", "layers", "context", "size"}:
+        return False
+    return True
+
+
+# --- Subject attribution (gaps build 2026-12-08-subject, Arch's brief) -----
+#
+# Every generic claim now carries an OWNER: the system the number was
+# measured on, the text that supports it, and whether it is bound.
+# A number whose sentence does not establish ownership is "owner
+# unclear" and stays out of agreement/conflict scoring — compare
+# partitions such claims into the owner_unclear bucket instead of
+# pooling them by value alone.
+#
+# Owner determination, first hit wins:
+#   1. respectively-pair — "<A> and <B> <verb> <X> and <Y>
+#      respectively" binds A->X, B->Y (with the sentence's benchmark).
+#   2. sentence-lead — "<Owner> <scoring-verb> ..." (S1), "On
+#      <Bench>, <Owner> <scoring-verb> ..." (S2), a line label
+#      "<Owner>:" (S3), a reporting verb ("Cohere says <Owner>
+#      <verb>"), or a second clause ("... and <Owner> <verb>").
+#   3. the existing subject machinery (_generic_subject, the
+#      exactly-one rule, pair inheritance), with the comparator
+#      guards below.
+# "beats" is never a sentence-lead verb and never a metric cue: in
+# "Transcribe 2 beats it by a wide margin: 4.39% against 7.84%"
+# the 7.84% is the loser's figure, not the winner's.
+
+# One owner-phrase token: a capitalised word (with an optional
+# dotted version suffix — "GPT-5.6", not "GPT-5"), a version token,
+# or a size token ("2B-parameter", "450M", "v3") — plus a lowercase
+# hyphenated descriptor ("large-v3" in "Whisper large-v3"), which
+# lets the phrase reach its verb; the slug builder drops descriptors.
+# The dotted suffix requires a digit after each dot, so a
+# sentence-final period is never swallowed into the token.
+_OWNER_TOKEN = r"(?:[A-Z][\w-]*(?:\.\d+[\w.-]*)?|\d+(?:\.\d+)*[A-Za-z-]*|v\d+(?:\.\d+)*[A-Za-z]*|[a-z]+-[A-Za-z0-9]+)"
+_OWNER_PHRASE = _OWNER_TOKEN + r"(?:\s+" + _OWNER_TOKEN + r"){0,2}"
+_SCORING_VERB = (r"(?i:scores?|scored|achieves?|achieved|averages?|averaged|"
+                 r"posts?|posted|marks?|marked|records?|recorded|"
+                 r"reaches?|reached|leads?|led|matches|matched|manages(?:\s+to)?|"
+                 r"identifies|identified)")
+# Verbs the comma-phrase variant may NOT use: "matched" names the
+# thing matched, not the thing measured ("Nano matched that earlier
+# model's accuracy and posted 5.22%" — the 5.22 is Nano's, but only
+# "posted" says so); "leads"/"manages" are likewise indirect.
+# "identified" joins them: after a comma it is a participial use
+# ("the model, identified as X, ..."), not a measurement.
+_COMMA_VERB_EXCLUDED = {"matched", "leads", "led", "manages",
+                         "identified", "identifies"}
+_OWNER_INVALID_FIRST = frozenset({
+    "the", "a", "an", "it", "this", "that", "they", "we", "you", "he",
+    "she", "its", "their", "his", "her", "our", "your", "my",
+    "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten",
+    # Months and dates are labels, not owners.
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
+    "oct", "nov", "dec", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "saturday", "sunday",
+    # Benchmark words: a phrase that starts with one of these is the
+    # benchmark, not the measured system ("Open Universal Arabic ...").
+    "open", "universal", "asr", "leaderboard", "benchmark", "fleurs",
+    "chime", "gpqa", "mmlu", "swe", "bench", "hle", "frontier",
+    "terminal", "exploitgym",
+    # Metric words: "WER" is the measurement, never the owner.
+    "wer", "cer", "score", "accuracy", "error", "rate",
+    # Common sentence words and language names: a phrase starting
+    # with one of these is prose, not a system ("Across six ...",
+    # "For English, ..."). Also used by the merge gates' systems
+    # count, so a sentence-initial preposition never counts as a
+    # named system.
+    "for", "on", "in", "at", "with", "from", "by", "across", "over",
+    "under", "into", "about", "between", "through", "during",
+    "against", "within", "without", "upon", "among", "toward",
+    "towards", "along", "around", "behind", "beyond", "plus",
+    "except", "until", "since", "than", "then", "thus", "such",
+    "same", "other", "another", "own", "just", "also", "even",
+    "still", "now", "here", "there", "where", "which", "who",
+    "whom", "whose", "what", "how", "why", "not", "never",
+    "always", "often", "once", "each", "every", "most", "more",
+    "less", "first", "second", "all", "any", "both", "per", "via",
+    "new", "old",
+    "english", "arabic", "french", "german", "spanish", "chinese",
+    "japanese", "korean", "hindi", "portuguese", "italian", "dutch",
+    "russian",
+})
+# A single-token phrase that is only an organisation is not an owner
+# ("Cohere scores 4.39%" is Transcribe 2's figure, not Cohere's).
+# "Mistral" is deliberately absent: it is a model family in the
+# registry, so "Mistral scores ..." may own the figure.
+_OWNER_ORG_WORDS = frozenset({
+    "cohere", "openai", "elevenlabs", "microsoft", "nvidia", "google",
+    "meta", "amazon", "apple", "anthropic", "deepseek", "kimi", "xai",
+})
+_VERSION_SIZE_TOKEN_RE = re.compile(r"^(?:v?\d+(?:\.\d+)*|\d+[BMK])$")
+
+
+def _owner_phrase_slug(phrase: str) -> str:
+    """Slug for an owner phrase. Size descriptors drop out
+    ("2B-parameter Transcribe 2" -> "transcribe-2"; "Whisper
+    large-v3" -> "whisper"); the rest join with hyphens. A bare
+    size token ("450M") drops only when it LEADS the phrase (a size
+    prefix); anywhere else it is the model's version ("Bison 31B"
+    -> "bison-31b", "GigaChat 4 708B" -> "gigachat-4-708b"), and
+    dropping it would split one model into two subjects."""
+    toks = []
+    for i, t in enumerate(phrase.split()):
+        if re.match(r"^[a-z]+-", t):
+            continue  # lowercase descriptor like "large-v3"
+        if re.match(r"^\d", t) and ("-" in t or (i == 0 and re.fullmatch(r"\d+[BMK]", t))):
+            continue  # size descriptor like "2B-parameter", "450M"
+        toks.append(t)
+    return re.sub(r"[^a-z0-9]+", "-", " ".join(toks).lower()).strip("-")
+
+
+def _owner_phrase_valid(phrase: str) -> bool:
+    """True when a candidate owner phrase names a measured system."""
+    toks = phrase.split()
+    if not toks:
+        return False
+    first = toks[0].lower()
+    if first in _OWNER_INVALID_FIRST:
+        return False
+    if len(toks) == 1 and first in _OWNER_ORG_WORDS:
+        return False
+    if any(t.lower() in _OWNER_INVALID_FIRST for t in toks):
+        return False
+    # A phrase of only numbers/dates is a label, not an owner.
+    if all(re.match(r"^\d", t) for t in toks):
+        return False
+    # A phrase STARTING with a bare number is a count, not an owner
+    # ("829 CVEs" — the thousands fragment of "1,829 CVEs"). A
+    # number-first token is allowed only when it carries a size unit
+    # ("2B-parameter", "450M"), which the slug builder drops anyway.
+    if re.match(r"^\d", toks[0]) and not re.match(
+            r"^\d+(?:\.\d+)?(?:[BMK]|[A-Za-z]+-?parameters?)$", toks[0]):
+        return False
+    # At least one token must start with a capital letter (a name),
+    # not just a size or version token.
+    if not any(re.match(r"^[A-Z]", t) for t in toks):
+        return False
+    return True
+
+
+def _owner_phrase_is_model(phrase: str) -> bool:
+    """True when a candidate owner phrase is a plausible MODEL name,
+    not a topic or a company. A multi-word name is a model
+    (\"Transcribe 2 Nano\", \"Cohere Transcribe\"); a single token is
+    one only when it is a registry model (\"Argon\", \"Mistral\") or
+    carries a version/size digit (\"GPT-6\", \"v1.1\", \"450M\"). A
+    bare single capital word (\"Wiki\", \"Stainless\") is a topic or a
+    company, never a model — it must not own a figure as a line
+    label, and it must not count as a system in the ambiguous-sentence
+    gate (the Nov 9 \"Wiki:\" label bound the 420M corpus count to
+    \"wiki\", and \"Wiki\"/\"Stainless\" blocked the 420M subject merge)."""
+    toks = phrase.split()
+    # Name tokens only: a lowercase hyphenated descriptor ("large-v3",
+    # "high-severity") is not a name — "high-severity Firefox" is one
+    # name token (Firefox), not a two-token model name.
+    name_toks = [t for t in toks if not re.match(r"^[a-z]+-", t)]
+    if len(name_toks) >= 2:
+        return True
+    if _MODEL_TOKEN_RE.search(phrase):
+        return True
+    if re.search(r"\d", phrase):
+        return True
+    return False
+
+
+_SENTENCE_LEAD_RE = re.compile(
+    r"^(?:(?i:the)\s+)?"
+    r"(?:(?P<size>\d+(?:\.\d+)?[A-Za-z]*-?(?:parameters?|[BMK]))\s+)?"
+    r"(?P<phrase>" + _OWNER_PHRASE + r")"
+    r"(?:,\s*(?P<comma>[^,]{1,80}?))?\s+"
+    r"(?:(?i:also|even|still|now|just)\s+)?"
+    r"(?P<verb>" + _SCORING_VERB + r")\b")
+_MID_OWNER_RE = re.compile(
+    r"(?:(?i:,?\s+and\s+|;\s+|—\s+|:\s+|says\s+|said\s+|reports\s+|reported\s+))"
+    r"(?P<phrase>" + _OWNER_PHRASE + r")\s+"
+    r"(?P<verb>" + _SCORING_VERB + r")\b")
+_LINE_LABEL_RE = re.compile(
+    r"^(?:(?i:the)\s+)?(?P<phrase>" + _OWNER_PHRASE + r")\s*:\s")
+_ON_BENCH_PREFIX_RE = re.compile(
+    r"^(?i:on|in|for|at)\s+(?:[^,]|,\d){1,80}?,(?!\d)\s*")
+
+
+def _sentence_owners(sentence: str):
+    """Clause owners in a sentence: a list of (verb_end, slug,
+    display, evidence) — the nearest preceding entry owns a number.
+    S1: the sentence lead ("Transcribe 2 Nano also manages to ...").
+    S2: the same lead after an "On <Bench>," prefix. S3: a line
+    label ("Transcribe 2 Nano: 450M ..."). Plus a reporting verb
+    ("Cohere says Transcribe 2 scored ...") and a second clause
+    ("... and Nano scores ..."), so a compound sentence never gives
+    the second clause's figures to the first clause's owner."""
+    owners = []
+
+    def _try_lead(text: str, base: int, evidence_prefix: str = ""):
+        m = _SENTENCE_LEAD_RE.match(text)
+        if not m:
+            return
+        phrase = m.group("phrase")
+        verb = m.group("verb").lower()
+        if m.group("comma") and verb.split()[0] in _COMMA_VERB_EXCLUDED:
+            return
+        if not _owner_phrase_valid(phrase):
+            return
+        slug = _owner_phrase_slug(phrase)
+        if not slug:
+            return
+        owners.append((base + m.end("verb"), slug, phrase,
+                       (evidence_prefix + text[:m.end("verb")]).strip()))
+
+    _try_lead(sentence, 0)
+    if not owners:
+        # S2: "On <Bench>, <Owner> <verb> ..."
+        pm = _ON_BENCH_PREFIX_RE.match(sentence)
+        if pm:
+            _try_lead(sentence[pm.end():], pm.end())
+            if not owners:
+                # A descriptive comma-phrase may sit between the
+                # bench prefix and the lead ("On CHiME-6, a test of
+                # real conversations recorded on distant microphones
+                # in homes, Transcribe 2 scores 13.26%") — skip one
+                # more comma-phrase (<=80 chars) and try the lead
+                # again. The lead regex itself handles one comma-phrase
+                # after the owner, so this only fires when the phrase
+                # precedes the owner entirely.
+                rest = sentence[pm.end():]
+                cm = re.match(r"[^,]{1,80}?,(?!\d)\s*", rest)
+                if cm:
+                    _try_lead(rest[cm.end():], pm.end() + cm.end())
+    if not owners:
+        # S3: a line label owns the numbers on its line — but only
+        # when the label names a MODEL ("Transcribe 2 Nano: 450M
+        # ..."). A bare topic word ("Wiki:") is a section label, not
+        # an owner (see _owner_phrase_is_model).
+        lm = _LINE_LABEL_RE.match(sentence)
+        if lm:
+            phrase = lm.group("phrase")
+            if _owner_phrase_valid(phrase) and _owner_phrase_is_model(phrase):
+                slug = _owner_phrase_slug(phrase)
+                if slug:
+                    owners.append((lm.end(), slug, phrase,
+                                   sentence[:lm.end()].strip()))
+    for m in _MID_OWNER_RE.finditer(sentence):
+        phrase = m.group("phrase")
+        verb = m.group("verb").lower()
+        if not _owner_phrase_valid(phrase):
+            continue
+        slug = _owner_phrase_slug(phrase)
+        if not slug:
+            continue
+        owners.append((m.end("verb"), slug, phrase,
+                       sentence[max(0, m.start("phrase")):m.end("verb")].strip()))
+    owners.sort(key=lambda o: o[0])
+    return owners
+
+
+_RESPECTIVELY_RE = re.compile(
+    r"(?P<a>" + _OWNER_PHRASE + r")\s+and\s+"
+    r"(?P<b>" + _OWNER_PHRASE + r")\s+"
+    r"(?P<verb>" + _SCORING_VERB + r")\s+"
+    # A clause may sit between the verb and the figures ("lead the
+    # open-weight models we evaluated across six long-form English
+    # datasets, at 7.77% and 8.20% WER respectively") — allow up to
+    # 150 chars of digit-free, sentence-boundary-free text, so the
+    # pair still has to be the sentence's own figures.
+    r"(?:[^.;\d]{0,150}?)?"
+    r"(?P<x>[\d,]+(?:\.\d+)?)\s*%?\s+and\s+"
+    # A metric word may sit between the second figure and
+    # "respectively" ("8.20% WER respectively").
+    r"(?P<y>[\d,]+(?:\.\d+)?)\s*%?\s+(?:[A-Z]{2,}\s+)?respectively\b")
+
+
+def _respectively_benchmark(sentence: str, resp_end: int) -> str:
+    """The benchmark named right after "respectively" ("... 19.96%
+    and 22.29% respectively on the Open Universal Arabic ASR
+    Leaderboard")."""
+    tail = sentence[resp_end:resp_end + 120]
+    m = re.match(r"\s*(?:on|in|at|for)\s+(?:the\s+)?", tail, re.I)
+    if not m:
+        return ""
+    rest = tail[m.end():]
+    for p in sorted(_GENERIC_BENCHMARK_PHRASES, key=len, reverse=True):
+        if rest.lower().startswith(p.lower()):
+            return p
+    cm = _GENERIC_CAMEL_RE.match(rest)
+    if cm:
+        return cm.group(0)
+    return ""
+
+
+def _respectively_owners(sentence: str, numbers):
+    """Map num_start -> (slug, display, evidence, benchmark) for an
+    explicit "<A> and <B> <verb> <X> and <Y> respectively" pair.
+    Sentence-local binding only — no registry broadening."""
+    m = _RESPECTIVELY_RE.search(sentence)
+    if not m:
+        return {}
+    a, b = m.group("a"), m.group("b")
+    if not _owner_phrase_valid(a) or not _owner_phrase_valid(b):
+        return {}
+    try:
+        xv = float(m.group("x").replace(",", ""))
+        yv = float(m.group("y").replace(",", ""))
+    except ValueError:
+        return {}
+    # The two numbers, in order, must be numbers of this sentence.
+    nums = [n for n in numbers
+            if abs(float(n["value"]) - xv) < 1e-9
+            or abs(float(n["value"]) - yv) < 1e-9]
+    if len(nums) < 2:
+        return {}
+    x_num = next((n for n in nums if abs(float(n["value"]) - xv) < 1e-9), None)
+    y_num = next((n for n in nums if abs(float(n["value"]) - yv) < 1e-9), None)
+    if x_num is None or y_num is None or x_num is y_num:
+        return {}
+    bench = _respectively_benchmark(sentence, m.end())
+    evidence = sentence[m.start("a"):m.end()].strip()
+    return {
+        x_num["start"]: (_owner_phrase_slug(a), a, evidence, bench),
+        y_num["start"]: (_owner_phrase_slug(b), b, evidence, bench),
+    }
+
+
+_COMPARATOR_WORD_RE = re.compile(
+    r"(?:than|compared\s+with|compared\s+to|versus|vs\.?|against|as|"
+    r"beats?|outperform\w*|edges?\s+out|surpass\w*|outscor\w*|"
+    r"trails?|lags?|behind|above|below)\s*$", re.I)
+_NAME_WORD_RE = re.compile(
+    r"(?:[A-Z][\w-]*|v?\d+(?:\.\d+)?[A-Za-z]*|\d+[BMK]|[a-z]+-[A-Za-z0-9]+)\s*$")
+_COMPARATIVE_VERB_RE = re.compile(
+    r"\b(?:beats?|outperform\w*|edges?\s+out|surpass\w*|outscor\w*)\b[^.;]{0,80}$",
+    re.I)
+
+
+def _model_token_is_comparator(sentence: str, tok_start: int, tok_end: int,
+                             num_start: int = None) -> bool:
+    """True when a model token is named only as the thing measured
+    AGAINST, not the measured subject. Covers (i) a comparator
+    immediately before the name ("beats ElevenLabs Scribe v3" — the
+    token "Scribe" is preceded by the comparator through the name's
+    own words); (ii) "than both A and B" lists (the second item is
+    preceded by "and", the first by "than both"); (iii) "<verb> both
+    A and B" lists ("edges out both ... and Mistral ..."); (iv)
+    "<verb> ... including A and B" lists ("outperform commercial
+    APIs including X and Y"). The run-39 "beats" family — beats,
+    outperform, edges out, surpass — was missing from every
+    exclusion list, which is how a beaten model became the subject
+    of the winner's figures (5.22% -> "mistral", 450M -> "mistral",
+    5.38% -> "mistral")."""
+    # A possessive right after the token ("compared with Argon's 50")
+    # vetoes the comparator reading, as it does the baseline reading:
+    # the model owns the following figure, it is not the thing
+    # measured against. The veto fires only when the target number is
+    # AFTER the token — the possessive owns THAT number. A token after
+    # the target number ("... at 5.38% and Mistral's ... at 5.31%"
+    # for the 5.38) owns a LATER figure, so it stays a comparator
+    # object for this one.
+    if num_start is not None and num_start > tok_end and \
+            sentence[tok_end:tok_end + 8].lstrip().startswith("'s"):
+        return False
+    tail = sentence[max(0, tok_start - 120):tok_start]
+    # (i) strip the token's own name-words, then a "both", then look
+    # for a comparator marker.
+    t = tail
+    for _ in range(3):
+        m = _NAME_WORD_RE.search(t)
+        if not m:
+            break
+        t = t[:m.start()]
+    t = re.sub(r"\bboth\s+$", "", t, flags=re.I)
+    if _COMPARATOR_WORD_RE.search(t):
+        return True
+    # First item of an "including"-list right after the word.
+    m_inc = re.search(r"\bincluding\s+$", t, re.I)
+    if m_inc and _COMPARATIVE_VERB_RE.search(t[:m_inc.start()]):
+        return True
+    # (ii)-(iv) second item of an "and"-list: strip "and", then the
+    # first item's trailing figure ("at 5.38%") and name-words. The
+    # "and" must join items of ONE comparator list, so the first item
+    # has to be introduced by "both" or "including": a bare
+    # comparator before the first item means the comparison is already
+    # complete ("X beats Y and Z scores ...") and Z is a new subject,
+    # not a comparator object.
+    m_and = re.search(r"\band\s+$", tail, re.I)
+    if not m_and:
+        return False
+    t2 = tail[:m_and.start()]
+    t2 = re.sub(r"(?:\bat\s+)?[\d,]+(?:\.\d+)?\s*%?\s*$", "", t2, flags=re.I)
+    for _ in range(3):
+        m = _NAME_WORD_RE.search(t2)
+        if not m:
+            break
+        t2 = t2[:m.start()]
+    t2_both, n_both = re.subn(r"\bboth\s+$", "", t2, flags=re.I)
+    if n_both and _COMPARATOR_WORD_RE.search(t2_both):
+        return True
+    m_inc2 = re.search(r"\bincluding\s+$", t2, re.I)
+    if m_inc2 and _COMPARATIVE_VERB_RE.search(t2[:m_inc2.start()]):
+        return True
+    # (v) a bare "<comparative-verb> A and B" list — no "both", no
+    # "including" ("beats ElevenLabs' Scribe v3 and Mistral's ...",
+    # "beats two commercial APIs on English: ElevenLabs Scribe v3
+    # and Mistral ..."). The first item is introduced by the verb
+    # itself, so the "both"/"including" requirement above never
+    # fires — and the beaten second item became the subject of the
+    # winner's figures (Cohere's 450M and Pondero's 5.22% both read
+    # as "mistral"). The caution the "both"/"including" requirement
+    # encodes is the "X beats Y and Z scores ..." shape, where Z is
+    # a NEW subject, not a list item — so the bare-verb case fires
+    # only when the token is NOT followed by a scoring verb (after
+    # its own possessive and name-words): a token followed by
+    # "scores"/"achieves"/... starts a new clause and is a subject;
+    # a token followed by more name-words, a possessive, or the end
+    # of the sentence is the list's second item.
+    if _COMPARATIVE_VERB_RE.search(t2) or _COMPARATOR_WORD_RE.search(t2):
+        _after = sentence[tok_end:tok_end + 60]
+        _after = re.sub(r"^'s\s+", "", _after)
+        for _ in range(3):
+            _m = _NAME_WORD_RE.search(_after)
+            if not _m:
+                break
+            _after = _after[_m.end():]
+        _after = _after.lstrip()
+        if not re.match(_SCORING_VERB, _after):
+            return True
+    return False
+
+
+def _owner_slug_equivalent(a: str, b: str) -> bool:
+    """Two owner slugs name the same system when they are equal, or
+    one is a trailing-token suffix of the other ("nano" is the
+    trailing token of "transcribe-2-nano", so the docs that call the
+    model "Nano" and the docs that call it "Transcribe 2 Nano" agree
+    on the owner). A bare version/size token never qualifies as the
+    shorter side ("v3" is not an alias for "scribe-v3"), and a
+    prefix is not a suffix ("transcribe-2" is not "transcribe-2-nano")."""
+    if not a or not b or a == b:
+        return a == b
+    at, bt = a.split("-"), b.split("-")
+    for short, long_ in ((at, bt), (bt, at)):
+        if len(short) < len(long_) and long_[-len(short):] == short:
+            if not _VERSION_SIZE_TOKEN_RE.fullmatch("-".join(short)):
+                return True
+    return False
+
+
+def _claim_sentence_systems(span: str) -> List[str]:
+    """Distinct systems named in a claim's sentence (its span).
+    Registry model tokens (longest match wins per overlapping run)
+    plus valid capitalised owner phrases, with adjacent phrases
+    merged when the gap between them is at most 4 chars and holds
+    no semicolon (a multi-word name the 3-token phrase cap split,
+    or a possessive "'s " join -- "Cohere Transcribe 2 Nano" is one
+    system, not two). A single all-caps token ("OLC") or a
+    single-letter token ("V" in "ΔV") never counts, and a phrase
+    overlapping a model-token span is the model token, not a second
+    system. A sentence that names two or more systems is ambiguous
+    about which one owns an unstated number in it -- the merge gates
+    use this to refuse a value-only attachment there, while a
+    sentence naming zero or one system leaves the merge's
+    unique-value discipline intact."""
+    span = span or ""
+    # Model tokens: keep the longest match per overlapping run
+    # ("GPT-5.6 Cyber" is one system, not "GPT-5" plus "GPT-5.6 Cyber").
+    model_spans = []  # (start, end, slug)
+    for m in _MODEL_TOKEN_RE.finditer(span):
+        s, e = m.start(1), m.end(1)
+        slug = _model_slug(m.group(1))
+        if any(s >= a and e <= b for a, b, _ in model_spans):
+            continue
+        model_spans = [(a, b, sl) for a, b, sl in model_spans
+                       if not (a >= s and b <= e)]
+        model_spans.append((s, e, slug))
+    items = list(model_spans)
+    for m in re.finditer(_OWNER_PHRASE, span):
+        phrase = m.group(0)
+        if any(m.start() < b and m.end() > a for a, b, _ in model_spans):
+            continue
+        toks = phrase.split()
+        if len(toks) == 1 and (toks[0].isupper() or len(toks[0]) < 2):
+            continue
+        if not _owner_phrase_valid(phrase):
+            continue
+        if not _owner_phrase_is_model(phrase):
+            continue
+        slug = _owner_phrase_slug(phrase)
+        if slug:
+            items.append((m.start(), m.end(), slug))
+    items.sort(key=lambda t: t[0])
+    merged = []
+    for s, e, slug in items:
+        if merged:
+            ps, pe, pslug = merged[-1]
+            gap = span[pe:s]
+            if s - pe <= 4 and ";" not in gap:
+                merged[-1] = (ps, e, pslug if pslug == slug else pslug + "-" + slug)
+                continue
+        merged.append((s, e, slug))
+    slugs = []
+    for _, _, slug in merged:
+        if not any(_owner_slug_equivalent(s, slug) for s in slugs):
+            slugs.append(slug)
+    return slugs
 
 
 def _generic_subject(sentence: str, num: Dict, numbers: List[Dict]) -> Tuple[str, str]:
@@ -4322,6 +5273,15 @@ def _generic_subject(sentence: str, num: Dict, numbers: List[Dict]) -> Tuple[str
             continue
         if _model_token_is_baseline(seg_before, m.start(),
                                     seg_before[m.end():]):
+            continue
+        # Subject-attribution build 2026-12-08 (guard G3): a model
+        # named only as the thing measured against — including the
+        # "beats" family the baseline check never covered — is never
+        # the subject. Positions are sentence-absolute for the
+        # comparator lookback (the comparator may sit before this
+        # segment's start, e.g. "edges out both X at 5.38% and ...").
+        if _model_token_is_comparator(sentence, prev_end + m.start(1),
+                                      prev_end + m.end(1), num["start"]):
             continue
         display = m.group(1)
         return _model_slug(display), display
@@ -4407,11 +5367,44 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             re.search(r"percentage\s+points?\b",
                       sentence[num["end"]:num["end"] + 25], re.I):
         return "uncertainty"
+    # Gaps build 2026-12-10 (run-40 gap 2): an Elo list spans
+    # sentences. The model card's "1,072 Elo for Nano Banana 3"
+    # is followed by "1,040 for the new model and 1,098 for 2.1"
+    # and "1,109 for Nano Banana 3 and 997 for GPT-Image-2.5
+    # Sunburst", with no "Elo" in the later sentences — so the
+    # 1,040 was misread as a "models" count (the word "model" in
+    # "for the new model" is the subject, not a count) and the
+    # rest never minted at all. A bare integer in the Elo range
+    # (100–3000), followed by "for", in this sentence or the two
+    # before it carrying an "Elo" cue, is an Elo score. Percents,
+    # currency, magnitudes and sizes never reach here (they are
+    # handled by their own passes); the range keeps small counts
+    # ("3 for the new model") out.
+    if not num.get("currency") and num.get("unit") in ("", "count") \
+            and float(num["value"]).is_integer() \
+            and 100 <= float(num["value"]) <= 3000 \
+            and re.match(r"\s*for\s+", sentence[num["end"]:num["end"] + 12]):
+        earlier = sentences[max(0, sent_idx - 2):sent_idx]
+        # A bare "150 for each team" must not inherit an earlier Elo
+        # merely because it is nearby. Require a paired rating list
+        # and an explicit comparison/evaluation cue for carry-over.
+        if (re.search(r"\bElo\b", sentence)
+                or (any(re.search(r"\bElo\b", s) for s in earlier)
+                    and re.search(r"\b(?:compar\w*|evaluat\w*|benchmark\w*|rating\w*|"
+                                  r"reports?\b|layer decomposition)\b", sentence, re.I)
+                    and len(re.findall(r"\b\d[\d,]*\s+for\s+", sentence)) >= 2)):
+            return "score"
     # v1.8.7 Region 0 (fraction): a numerator followed by "of <number>
     # <count-noun>" takes that noun's family ("41 of 57 facts" — the
     # 41 is a facts count; the "facts" cue sits after the 57, so the
     # ordinary cue logic would hand it to the 57 instead).
-    frac_m = re.match(r"\s*of\s+\d+(?:\.\d+)?\s+([A-Za-z]+)",
+    # Gaps build 2026-12-08 (run-39 gap 12a): the denominator may be
+    # a number WORD ("five of six benchmarks") — the digit-only form
+    # left "five" to be claimed by a distant cue ("parameters", from
+    # "under one billion parameters" earlier in the sentence) while
+    # "six" correctly minted as benchmarks. "benchmark" joins the
+    # family map for the same reason.
+    frac_m = re.match(r"\s*of\s+(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+([A-Za-z]+)",
                       sentence[num["end"]:num["end"] + 30])
     if frac_m:
         frac_word = frac_m.group(1).lower().rstrip("s")
@@ -4423,7 +5416,7 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             "vulnerabilitie": "vulnerabilities", "exploit": "exploits",
             "patche": "patches", "patch": "patches",
             "component": "components", "module": "modules",
-            "feature": "features",
+            "feature": "features", "benchmark": "benchmarks",
         }.get(frac_word)
         if frac_family:
             return frac_family
@@ -4508,7 +5501,14 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             # v1.8.9 (run-20 gap 8): a cost word vetoes it too — a
             # "32% lower cost per task" in a benchmark-naming clause
             # is a cost delta, not a score on that benchmark.
-            if not re.search(r"\b(?:faster|slower|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b", near, re.I):
+            # Gaps build 2026-12-08 (run-39 gap 12b): "lower" /
+            # "higher" veto it as well — a percent followed by a
+            # comparative direction word is a relative change, not a
+            # score on the named benchmark ("35% lower than
+            # ElevenLabs Scribe v3" used to mint as an ElevenLabs
+            # score of 35.0). The comparative-percent fallback below
+            # then keys it as a relative improvement.
+            if not re.search(r"\b(?:faster|slower|lower|higher|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b", near, re.I):
                 return "score"
         # v1.8.8 r2: a benchmark lead-in ("- On Last Secure Code
         # Bench, function-level pass rate rose from 22.0% to 31.8%",
@@ -4527,7 +5527,11 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
         if prev and re.match(r"\s*[-•*]?\s*(?:On|For|In)\b", prev, re.I) and \
                 _generic_benchmark_phrase(prev):
             near = sentence[max(0, num["start"] - 20):num["end"] + 20]
-            if not re.search(r"\b(?:faster|slower|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b", near, re.I):
+            # Gaps build 2026-12-08 (run-39 gap 12b): same
+            # "lower"/"higher" veto as the clause-scoped check above
+            # — a comparative percent is a relative change, not a
+            # score on the lead-in benchmark.
+            if not re.search(r"\b(?:faster|slower|lower|higher|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b", near, re.I):
                 return "score"
         # v1.8.9 (run-20 gap 4): the harness pair — "On SWE-sweep,
         # it already leads on the mini-SWE harness (12.8%) and more
@@ -4555,9 +5559,42 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
                 not re.search(r"\bfrom\s+[\d.,]+\s*%\s+to\s+[\d.,]+\s*%",
                               clause_text, re.I):
             near = sentence[max(0, num["start"] - 20):num["end"] + 20]
-            if not re.search(r"\b(?:faster|slower|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b",
+            # Gaps build 2026-12-08 (run-39 gap 12b): same
+            # "lower"/"higher" veto as the clause-scoped check above.
+            if not re.search(r"\b(?:faster|slower|lower|higher|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*)\b",
                             near, re.I):
                 return "score"
+        # Gaps build 2026-12-10 (Fix 1 follow-on): a percent stated
+        # as "<System> at <value>%" is a score on that system —
+        # "ElevenLabs Scribe v3 at 5.38%", "Mistral's Voxtral Mini
+        # Transcribe 3 at 5.31%". The system name is a CamelCase
+        # token, a capitalized word with a version number, or a
+        # multi-word proper name (two or more capitalized words) in
+        # the ~35 chars before "at" — a bare vendor ("Google at 5%")
+        # or plain prose ("arrived at 5%") does not fire it. A
+        # comparative direction word after the number vetoes it (a
+        # delta, not a score), same veto as the benchmark-lead-in
+        # rules — and an explicit metric word in the near window
+        # ("WER", "latency", "perplexity") vetoes it too, so a
+        # "Nano at 5.22% WER" still mints as a WER through the
+        # ordinary cue scan. Without this, stoplisting ElevenLabs
+        # as a vendor (not a benchmark) un-mints both figures
+        # entirely — the harness rule above was their only minting
+        # path, and the ordinary cue scan finds no cue in the
+        # sentence. The benchmark field stays empty for these (a
+        # vendor is not a benchmark); the family is the score.
+        # Residual risk, documented: a place name in the same shape
+        # ("New York at 5%") would read as a score — the rule keys
+        # on the shape, like the harness rule it extends.
+        if re.search(r"\bat\s*$", sentence[max(0, num["start"] - 4):num["start"]]):
+            _before_at = sentence[max(0, num["start"] - 35):max(0, num["start"] - 3)]
+            _cap_words = re.findall(r"\b[A-Z][A-Za-z]*\b", _before_at)
+            if len(_cap_words) >= 2 or re.search(
+                    r"\b[A-Z][a-z]+\s+v?\d", _before_at):
+                near = sentence[max(0, num["start"] - 20):num["end"] + 20]
+                if not re.search(r"\b(?:faster|slower|lower|higher|recall|relative|percentage|cost|price|cheaper|complet\w*|refus\w*|wer|word error rates?|latenc\w*|perplexity)\b",
+                                near, re.I):
+                    return "score"
     # v1.8.9 (run-20 gap 12): a number immediately followed by a
     # plural count noun names a count OF that noun ("Neon's four
     # levels" is a count of levels, not a token figure — the
@@ -4572,6 +5609,17 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
     # of anything — the rule as first written fired on those and
     # minted family "matches", breaking the bare-fragment row test.
     _after_noun = re.match(r"\s+([A-Za-z]+)", sentence[num["end"]:num["end"] + 20])
+    # Gaps build 2026-12-06 (G9b, Dec 6 run 37): a digit directly
+    # followed by "simulation(s)" is a simulation count ("trained on
+    # 40,000 simulations"). Digits fire for this one noun only — the
+    # general digit rule stays closed, because a digit followed by a
+    # plural verb ("31.4% matches") is not a count of anything. A
+    # hyphenated modifier ("219 core-hours per simulation") does not
+    # fire it: the word after the number is "core", not "simulation".
+    # An adjective between number and noun ("64 saved simulations")
+    # still does not mint — same limitation as the magnitude loop.
+    if _after_noun and _after_noun.group(1).lower() in ("simulation", "simulations"):
+        return "simulations"
     if _after_noun and not re.search(r"\d", str(num.get("raw", ""))):
         _noun = _after_noun.group(1).lower()
         # A plural ends in a single "s" — "pass"/"class"/"stress"
@@ -4625,11 +5673,120 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
         # performance comparable..." is a parameter count, not a score.
         # Scores are measurements, not magnitudes; 1e6 is far above
         # any real score (board scores run to the thousands).
-        if family == "score" and float(num["value"]) >= 1e6:
+        # Subject-attribution build 2026-12-08: "word error rate" is
+        # a score for this guard (it was "score" before the split).
+        if family in _SCORE_FAMILIES and float(num["value"]) >= 1e6:
             continue
         for m in rx.finditer(sentence):
+            # Gaps build 2026-12-10 (run-41 gap 3): the count-noun
+            # families (agents / models / seats / connectors /
+            # users) are COUNTS, not the product name — "18.3% since
+            # the agent's Oct. 8 close", "20 partner plugins launch
+            # with the agent", "The model is 35% lower", "Opus 5
+            # agents ran 128 dreaming sessions" and "Scout agents
+            # identified 5,034 audit targets" all used to mint as
+            # agents/models claims because the word sat anywhere in
+            # the sentence. Two guards, not a distance ban (a ban
+            # broke genuine counts: "more than 200 foundation
+            # models", "300 MCP connectors", "daily active users
+            # are now up over 60%"):
+            # (a) a comparative percent never takes a count noun —
+            # "35% lower", "9% lower", "18.3% since ..." are a
+            # relative change or a stock move, not a count.
+            # (b) the FIRST count noun after the number is what the
+            # number counts — when it is a different noun ("128
+            # dreaming sessions", "25 evaluation questions", "5,034
+            # audit targets", "2,308 candidate findings", "10 new
+            # exploitation techniques", "20 partner plugins"), a
+            # distant count-noun cue must not claim the number.
+            # Modifiers and acronyms between the number and its own
+            # noun ("foundation models", "MCP connectors", "Fable
+            # 5.2 agents") do not block it.
+            if family in ("agents", "models", "seats", "connectors", "users"):
+                if is_percent and re.match(
+                        r"\s*(?:since|lower|higher|rise|rose|risen|drop|dropped|"
+                        r"fall|fell|fallen|increase|increased|decrease|decreased|"
+                        r"growth|grew|up|down)\b",
+                        sentence[num["end"]:num["end"] + 12], re.I):
+                    continue
+                _own_nouns = {
+                    "agents": {"agent", "agents"},
+                    "models": {"model", "models"},
+                    "seats": {"seat", "seats"},
+                    "connectors": {"connector", "connectors"},
+                    # "people" is the users cue's own alias
+                    # (the cue is \busers?\b|\bpeople\b) — "1
+                    # billion people using our Gemini app" counts
+                    # users, so "people" must not block the cue.
+                    "users": {"user", "users", "person", "people"},
+                }[family]
+                _skip = False
+                # Four words, not three: "six long-form English
+                # datasets" splits the hyphen, so "datasets" is the
+                # fourth word after the number.
+                for _w in re.findall(
+                        r"[A-Za-z]+", sentence[num["end"]:num["end"] + 32])[:4]:
+                    _lw = _w.lower()
+                    if _lw in _GENERIC_COUNT_NOUN_SKIP_SET:
+                        if _lw not in _own_nouns:
+                            _skip = True
+                        break
+                if _skip:
+                    continue
+                # (c) A percent is never a count of a noun that
+                # only shows up later in the clause — "Only 3.1%
+                # reflected incorrect analysis by the model" is a
+                # share of findings, not a count of models (Nov 7
+                # Linux feed; the strict-adjacency rule had this
+                # right). So a percent takes a count-noun cue that
+                # sits AFTER it only when it touches the number,
+                # or for the agents family when the percent is
+                # followed by a preposition naming the measured
+                # subject ("67.0% on Loom2Web for a 4B agent").
+                # A cue BEFORE the number is governed by (a)/(b)
+                # above — "daily active users are now up over 60%"
+                # is a genuine users figure.
+                if is_percent and m.start() >= num["end"]:
+                    _gap = sentence[num["end"]:m.start()].strip()
+                    _touching = (not _gap) or bool(
+                        re.fullmatch(_MODEL_TOKEN_RE.pattern, _gap))
+                    if not _touching and not (
+                            family == "agents" and re.match(
+                                r"\s+(?:on|in|at|for|with|of|by|from|to|per|vs|versus)\b",
+                                sentence[num["end"]:num["end"] + 12], re.I)):
+                        continue
             cues.append((m.start(), m.end(), family))
     if not cues:
+        # Gaps build 2026-12-06 (G6b, Dec 6 run 37): a percent followed
+        # by "lower"/"higher" with no named metric is a relative
+        # improvement ("its errors are 14% lower than the best
+        # baseline"). This is a FALLBACK, not a cue — a cue version
+        # stole the family from named metrics ("9% lower peak memory"
+        # must stay memory, with the rel marker the key already
+        # carries). The cue search above runs first; only a number
+        # nothing claimed reaches here.
+        # Gaps build 2026-12-10 (run-41 gap 2): the direction words
+        # are the whole comparative set, not just lower/higher —
+        # "35%+ rise in code submissions", "30% drop in review
+        # time", "50% up year over year" are relative improvements
+        # too. The optional "+"/"-" before the word covers "35%+".
+        if is_percent and re.match(
+                r"\s*[+−-]?\s*(?:lower|higher|rise|rose|risen|drop|dropped|"
+                r"fall|fell|fallen|increase|increased|decrease|decreased|"
+                r"growth|grew|up|down)\b",
+                sentence[num["end"]:num["end"] + 12], re.I):
+            return "relative improvement"
+        # Gaps build 2026-12-10 (run-41 gap 2): a percent of a named
+        # population with no other metric is a share — "nearly 90%
+        # of the Fortune 100 uses Gemini". The population is a
+        # capitalized phrase ("the Fortune 100"); lowercase
+        # populations are owned by their own cues ("60% of users"
+        # is users). Same fallback discipline as above: only a
+        # number nothing claimed reaches here.
+        if is_percent and re.match(
+                r"\s*of\s+(?:the\s+)?[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}\b",
+                sentence[num["end"]:num["end"] + 30]):
+            return "share"
         return None
 
     def _edge_dist(cs: int, ce: int, n: Dict) -> int:
@@ -4733,6 +5890,23 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             if family and family not in _GENERIC_DERIVED_FAMILIES:
                 return family
             if family:
+                # Gaps build 2026-12-08 (run-39 gap 12b): the walk-back
+                # below assumes the second number in the pair is a new
+                # VALUE of the base metric — but when this number is
+                # itself followed by "lower"/"higher" it is a second
+                # DELTA, not a value ("38% lower than ElevenLabs
+                # Scribe v3 and 35% lower than OpenAI Whisper
+                # large-v3" — the 35% used to inherit the 13.26% WER's
+                # "score" through the walk-back and mint as an
+                # ElevenLabs score of 35.0). A comparative percent is
+                # a relative improvement by the same rule the fallback
+                # at the end of this function applies.
+                if is_percent and re.match(
+                        r"\s*[+−-]?\s*(?:lower|higher|rise|rose|risen|drop|dropped|"
+                        r"fall|fell|fallen|increase|increased|decrease|decreased|"
+                        r"growth|grew|up|down)\b",
+                        sentence[num["end"]:num["end"] + 12], re.I):
+                    return "relative improvement"
                 # Derived family: walk back to the value number behind it.
                 earlier = None
                 for n in numbers:
@@ -4740,6 +5914,20 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
                         earlier = n
                 prev = earlier
                 continue
+        # Gaps build 2026-12-06 (G6b): a parallel comparative — "2.7
+        # percent more accurate on displacement and 4.8 percent on
+        # plastic strain" — the second percent inherits the first's
+        # metric ("more accurate" between them). Percents only: a
+        # following COUNT ("more accurate and uses 40 tokens") must
+        # never inherit a score family, so the marker alone is not
+        # enough — the number itself has to be a percent.
+        if is_percent and re.search(r"\bmore\s+accurat\w*\b", between, re.I):
+            if (sent_idx, prev["start"]) in _seen:
+                break
+            family = _generic_metric(sentences, sent_idx, prev, numbers,
+                                     _seen | {(sent_idx, num["start"])})
+            if family and family not in _GENERIC_DERIVED_FAMILIES:
+                return family
         break
     # Region 3: same clause first, then the whole sentence. Claiming
     # applies to BEFORE-cues only (a \"vulnerabilities\" cue that
@@ -4804,6 +5992,29 @@ def _generic_metric(sentences: List[str], sent_idx: int, num: Dict,
             if prev_numbers:
                 return _generic_metric(sentences, sent_idx - 1, prev_numbers[-1], prev_numbers,
                                       _seen | {(sent_idx, num["start"])})
+    # Gaps build 2026-12-06 (G6b): same comparative-percent fallback
+    # as above, for a sentence where cues exist but none claimed this
+    # number. Gaps build 2026-12-10: the whole comparative word set
+    # ("35%+ rise", "30% drop", "50% up year over year"), with the
+    # optional "+"/"-" before the word.
+    if is_percent and re.match(
+            r"\s*[+−-]?\s*(?:lower|higher|rise|rose|risen|drop|dropped|"
+            r"fall|fell|fallen|increase|increased|decrease|decreased|"
+            r"growth|grew|up|down)\b",
+            sentence[num["end"]:num["end"] + 12], re.I):
+        return "relative improvement"
+    # Gaps build 2026-12-10 (run-41 gap 2): the share fallback, for
+    # a sentence where cues exist but none claimed this number —
+    # "nearly 90% of the Fortune 100 uses Gemini, and ... we have
+    # sold more than 100 million seats" — the "seats" cue is in the
+    # sentence but too far from the 90% to claim it, so the percent
+    # never minted at all. Same pattern as the `if not cues:` share
+    # fallback above; a percent of a named capitalized population
+    # with no other metric is a share.
+    if is_percent and re.match(
+            r"\s*of\s+(?:the\s+)?[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}\b",
+            sentence[num["end"]:num["end"] + 30]):
+        return "share"
     return None
 
 
@@ -4883,8 +6094,15 @@ def _generic_denominator(sentence: str, num_end: int,
                 limit = n["start"]
                 break
     window = sentence[num_end:limit]
-    m = _GENERIC_DENOM_RE.search(window)
-    return m.group(0).strip() if m else ""
+    # Gaps build 2026-12-06 (G5): a hedge word is not a denominator.
+    # The first "per/of" match in the window may lead with a qualifier
+    # ("for a total of roughly 56 billion" — "of roughly"), so take
+    # the first match whose first word is a genuine denominator noun.
+    for m in _GENERIC_DENOM_RE.finditer(window):
+        if m.group(1).split()[0].lower() in _DENOM_HEDGE_WORDS:
+            continue
+        return m.group(0).strip()
+    return ""
 
 
 def _generic_qualifier(sentence: str, num_start: int) -> str:
@@ -5301,6 +6519,31 @@ _GENERIC_MULTIPLIER_X_RE = re.compile(
     r"\b(?:(about|approximately|roughly|nearly|around)\s+)?"
     r"(\d+(?:\.\d+)?)\s*x\s+(fast|faster|quickly|quick|slow|slower)\b",
     re.I)
+# Gaps build 2026-12-10 (run-41 gap 2): multipliers are not only
+# speed — "4x more accurate", "5x more usage", "2.8x launch token
+# volume" are headline figures too, and the multiplier pass was the
+# only reader that saw "x" at all. The "more" pattern's quality word
+# is a closed set, so a stray "4x more" never mints a junk family.
+# The bare "Nx <noun>" pattern takes the LAST noun as the kind
+# ("launch token volume" is a volume, not a token count — the filler
+# is greedy, so it takes "launch token" and leaves "volume") and
+# never matches "more" (the more-pattern owns those).
+_GENERIC_MULTIPLIER_MORE_KINDS = {
+    "accurate": "accuracy", "accuracy": "accuracy",
+    "usage": "usage", "efficient": "efficiency", "efficiency": "efficiency",
+    "effective": "effectiveness", "powerful": "power", "capable": "capability",
+    "reliable": "reliability",
+}
+_GENERIC_MULTIPLIER_MORE_RE = re.compile(
+    r"\b(?:(about|approximately|roughly|nearly|around)\s+)?"
+    r"(two|three|four|five|six|seven|eight|nine|ten|\d+(?:\.\d+)?)"
+    r"\s*x\s+more\s+(accurate|accuracy|usage|efficient|efficiency|effective|powerful|capable|reliable)\b",
+    re.I)
+_GENERIC_MULTIPLIER_X_NOUN_RE = re.compile(
+    r"\b(?:(about|approximately|roughly|nearly|around)\s+)?"
+    r"(\d+(?:\.\d+)?)\s*x\s+(?!more\s)"
+    r"(?:[a-z]+\s+){0,2}(volume|usage|accuracy|accurate|tokens?|requests?|models?|seats?)\b",
+    re.I)
 
 
 def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
@@ -5310,15 +6553,32 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
     after "than"/"as" following the speed word). A multiplier with no
     stated baseline still mints — the speed-ratio check then reports
     it as uncheckable rather than silently dropping a headline
-    exaggeration."""
+    exaggeration.
+
+    Gaps build 2026-12-10 (run-41 gap 2): multipliers are not only
+    speed. "Nx more <quality>" ("4x more accurate", "5x more
+    usage") and bare "Nx <noun>" ("2.8x launch token volume") mint
+    too, with the kind as the family (accuracy / usage / volume /
+    ...) instead of "speed", and direction "more". For those, the
+    subject comes from "for <model>" after the phrase first — the
+    footnote's nearest-before model is the BASELINE ("compared to
+    Gemini 3 Pro ... 2.8x launch token volume ... for Gemini 4
+    Neon"), not the subject — and the baseline falls back to
+    "compared to"/"versus"/"against <model>" anywhere in the
+    sentence. Non-speed multipliers are reported uncheckable with
+    the right note in _speed_ratio_checks: no measured durations
+    apply to them."""
     claims: List[Dict] = []
     seen = set()
     for si, sentence in enumerate(sentences):
-        for rx in (_GENERIC_MULTIPLIER_RE, _GENERIC_MULTIPLIER_X_RE):
+        for rx, _rx_kind in ((_GENERIC_MULTIPLIER_RE, "speed"),
+                             (_GENERIC_MULTIPLIER_X_RE, "speed"),
+                             (_GENERIC_MULTIPLIER_MORE_RE, "more"),
+                             (_GENERIC_MULTIPLIER_X_NOUN_RE, "noun")):
             for m in rx.finditer(sentence):
                 qualifier = (m.group(1) or "").lower()
                 word = m.group(2).lower()
-                speed = m.group(3).lower()
+                third = m.group(3).lower()
                 if word in _GENERIC_MULTIPLIER_WORDS:
                     value = _GENERIC_MULTIPLIER_WORDS[word]
                 else:
@@ -5326,13 +6586,40 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
                         value = float(word)
                     except ValueError:
                         continue
-                direction = ("faster" if speed in ("fast", "faster", "quickly", "quick")
-                             else "slower")
+                if _rx_kind == "speed":
+                    direction = ("faster" if third in ("fast", "faster", "quickly", "quick")
+                                 else "slower")
+                    kind = "speed"
+                elif _rx_kind == "more":
+                    direction = "more"
+                    kind = _GENERIC_MULTIPLIER_MORE_KINDS.get(third, third)
+                else:
+                    direction = "more"
+                    kind = _GENERIC_MULTIPLIER_MORE_KINDS.get(third, third)
+                    if kind in ("token", "tokens"):
+                        kind = "tokens"
+                    elif kind in ("request", "requests"):
+                        kind = "requests"
+                    elif kind in ("model", "models"):
+                        kind = "models"
+                    elif kind in ("seat", "seats"):
+                        kind = "seats"
                 before = sentence[:m.start()]
                 model_before = list(_MODEL_TOKEN_RE.finditer(before))
                 subject_slug = ""
                 subject_display = ""
-                if model_before:
+                if _rx_kind != "speed":
+                    # "for <model>" after the phrase is the subject —
+                    # the nearest model BEFORE the phrase is often the
+                    # baseline ("compared to Gemini 3 Pro ... 2.8x
+                    # launch token volume ... for Gemini 4 Neon").
+                    _for_m = re.search(
+                        r"\bfor\s+(" + _MODEL_TOKEN_RE.pattern + r")",
+                        sentence[m.end():m.end() + 80])
+                    if _for_m:
+                        subject_display = _for_m.group(1)
+                        subject_slug = _model_slug(subject_display)
+                if not subject_slug and model_before:
                     subject_display = model_before[-1].group(1)
                     subject_slug = _model_slug(subject_display)
                 if not subject_slug:
@@ -5350,6 +6637,17 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
                 if bm:
                     baseline_display = bm.group(1)
                     baseline_slug = _model_slug(baseline_display)
+                if not baseline_slug and _rx_kind != "speed":
+                    # The baseline may sit before the phrase
+                    # ("compared to Gemini 3 Pro over the same
+                    # four-day launch timeframe: 2.8x launch token
+                    # volume ...").
+                    _cmp_m = re.search(
+                        r"\b(?:compared to|versus|against)\s+("
+                        + _MODEL_TOKEN_RE.pattern + r")", sentence)
+                    if _cmp_m:
+                        baseline_display = _cmp_m.group(1)
+                        baseline_slug = _model_slug(baseline_display)
                 clause = re.split(r"[;,]|\bbut\b", before, flags=re.I)[-1]
                 if sentence.rstrip().endswith("?"):
                     stance = "question"
@@ -5359,7 +6657,7 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
                     stance = "conditional"
                 else:
                     stance = "asserted"
-                dedup = (si, m.start(), value, subject_slug, baseline_slug, direction, stance)
+                dedup = (si, m.start(), value, subject_slug, baseline_slug, direction, stance, kind)
                 if dedup in seen:
                     continue
                 seen.add(dedup)
@@ -5369,7 +6667,7 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
                 if subject_display:
                     label = f"{label} — {subject_display}"
                 claims.append({
-                    "entity_key": f"generic|multiplier|speed|||{subject_slug or 'unstated'}",
+                    "entity_key": f"generic|multiplier|{kind}|||{subject_slug or 'unstated'}",
                     "entity_label": label,
                     "numeric_value": float(value),
                     "unit": "x",
@@ -5380,7 +6678,7 @@ def _generic_multiplier_claims(sentences: List[str]) -> List[Dict]:
                     "claim_kind": "generic_quantitative",
                     "subject": subject_slug,
                     "subject_display": subject_display,
-                    "metric": "speed",
+                    "metric": kind,
                     "benchmark": "",
                     "context": "",
                     "context_numbers": "",
@@ -5474,7 +6772,7 @@ def _era_suggestions(text: str, source: str, doc_idx: int) -> List[Dict]:
                        + money + r" per (?:task|million (?:input|output) tokens)\.", re.I)
     candidates = []
     for paragraph in re.split(r"\n\s*\n", text):
-        sentences = [v.strip() for v in _GENERIC_SENT_SPLIT_RE.split(paragraph) if v.strip()]
+        sentences = _generic_split_sentences(paragraph)
         for statement, context in zip(sentences, sentences[1:]):
             match = price.fullmatch(statement)
             if not match:
@@ -5520,7 +6818,10 @@ def _headline_score_claims(title: str) -> List[Dict]:
         if m.start() > 0 and title[m.start() - 1].isalpha():
             continue
         magnitude = (m.group(3) or "").strip()
-        if magnitude and magnitude != "%":
+        # Gaps build 2026-12-06 (G10): the word form "percent" /
+        # "per cent" is a percent magnitude, same as "%" — a title
+        # score written "61.8 percent" is still a score.
+        if magnitude and magnitude.lower() not in ("%", "percent", "per cent"):
             continue
         try:
             value = float(digits.replace(",", ""))
@@ -5619,9 +6920,20 @@ def _generic_first_cue_family(sentence: str) -> str:
     """The family of the earliest metric cue in the sentence, or ""
     when the sentence names no metric. Used by the list rule: a
     number preceded by a model token in a sentence that names a
-    metric is that metric's figure."""
+    metric is that metric's figure.
+
+    Gaps build 2026-12-10 (run-41 gap 3): a count noun is not a
+    metric — "Telling models to ..." names models as the sentence's
+    subject, not as the number's metric, so the first cue must skip
+    the count-noun families (agents / models / seats / connectors /
+    users). Without this the 0.150 memory-gain cut in the Nov 9
+    packet reads as a "models" claim instead of a memory claim.
+    The pre-existing count families (tokens, parameters, ...) keep
+    their own history and are untouched here."""
     best = None
     for rx, family in _GENERIC_METRIC_CUES:
+        if family in ("agents", "models", "seats", "connectors", "users"):
+            continue
         m = rx.search(sentence)
         if m and (best is None or m.start() < best[0]):
             best = (m.start(), family)
@@ -5663,6 +6975,12 @@ def _split_both_models_claims(claims: List[Dict], text: str) -> List[Dict]:
             dup = dict(c)
             dup["subject"] = slug
             dup["subject_display"] = disp
+            # Subject-attribution build 2026-12-08: the split binds
+            # the owner too — the duplicated claim is that model's
+            # figure, not an unclear one.
+            dup["owner"] = slug
+            dup["owner_evidence"] = span[:200]
+            dup["owner_clear"] = True
             dup["entity_key"] = dup["entity_key"].replace("||unstated", f"||{slug}")
             out.append(dup)
     return out
@@ -5700,7 +7018,7 @@ def extract_generic_quantitative_claims(
     first_line = text.split("\n", 1)[0]
     if _GENERIC_HEADER_ORG_RE.match(first_line):
         body = text.split("\n", 1)[1] if "\n" in text else ""
-    sentences = [s for s in _GENERIC_SENT_SPLIT_RE.split(_without_metadata(body)) if s.strip()]
+    sentences = _generic_split_sentences(_without_metadata(body))
     # v1.8.8 r2: drop feed-header label lines (gap 8) before the
     # sentence loop — a "Source: ..." line is a label, never a claim.
     sentences = [s for s in sentences
@@ -5741,6 +7059,13 @@ def extract_generic_quantitative_claims(
     _sent_pair_tiers: Dict[int, Dict[int, str]] = {}  # per-sentence pricing-pair tiers (v1.8.9 gap 2c)
     for si, sentence in enumerate(sentences):
         numbers = _generic_numbers_in(sentence, sentences[si - 1] if si > 0 else "")
+        # Subject-attribution build 2026-12-08 (Arch's brief): the
+        # sentence's owner bindings, computed once — the respectively
+        # pair binds its two numbers directly, and the clause owners
+        # (sentence lead, "On <Bench>," lead, line label, reporting
+        # verb, second clause) bind the numbers that follow them.
+        _resp_overrides = _respectively_owners(sentence, numbers)
+        _sent_owners = _sentence_owners(sentence)
         prev_subject: Tuple[str, str] = ("", "")
         prev_num: Optional[Dict] = None
         for num in numbers:
@@ -5914,6 +7239,18 @@ def extract_generic_quantitative_claims(
                     if re.search(r"\b(?:than|vs\.?|against|versus|above|below|compared\s+(?:with|to))\b(?:[\d\s.,%]*\bfor\b)?\s*$",
                                  _before, re.I):
                         continue
+                    # Subject-attribution build 2026-12-08 (guard G3):
+                    # the "beats" family — beats, outperform, edges
+                    # out, surpass — plus "than both A and B" and
+                    # "<verb> ... including A and B" lists. A model
+                    # named only as the thing beaten never counts
+                    # toward the exactly-one set, or the winner's
+                    # figure reads as the loser's (run 39: Nano's
+                    # 5.22% and 450M, and ElevenLabs' 5.38%, all
+                    # minted subject "mistral").
+                    if _model_token_is_comparator(sentence, _mm.start(1), _mm.end(1),
+                                                  num["start"]):
+                        continue
                     if re.match(r"\s*:", sentence[_mm.end():_mm.end() + 4]) and \
                             sentence.rfind("(", 0, _mm.start()) > sentence.rfind(")", 0, _mm.start()):
                         continue
@@ -5943,6 +7280,97 @@ def extract_generic_quantitative_claims(
             # of rows, so clearing the subject here loses nothing.
             if family in ("rows", "columns"):
                 subject_slug, subject_display = "", ""
+            # Subject-attribution build 2026-12-08: owner binding.
+            # Respectively-pair first, then the nearest preceding
+            # clause owner, then the segment machinery above. The
+            # evidence is the text that supports the binding; a number
+            # no path binds stays owner-unclear (subject ""). A
+            # rows/columns count belongs to the table, never to a
+            # model, so the overrides never apply to it.
+            _owner_evidence = ""
+            _resp_bench = ""
+            if family not in ("rows", "columns"):
+                if num["start"] in _resp_overrides:
+                    subject_slug, subject_display, _owner_evidence, _resp_bench = \
+                        _resp_overrides[num["start"]]
+                else:
+                    _lead = [o for o in _sent_owners if o[0] <= num["start"]]
+                    _for_owner = None
+                    # A number whose own owner is named AFTER it
+                    # ("... up from 32.1% for GPT-5.6 Cyber") is not
+                    # the lead's figure: the "for/by <Model>" owner
+                    # owns it. The machinery's seg-after path already
+                    # finds registry models there; this catches
+                    # non-registry owners ("for Nano") — a single
+                    # all-caps token ("for OLC") is a test name,
+                    # never an owner. "by" is narrower than "for":
+                    # a "by <Name>" after a number is as often a
+                    # passive agent ("classified by Mozilla", "deemed
+                    # by the panel") as an owner, so "by" binds only
+                    # a MODEL owner ("by GPT-5.6 Cyber"), never a
+                    # bare org or topic word. When the for-owner is
+                    # the lead's own owner it is the same binding, so
+                    # it is discarded and the lead handles it.
+                    _next_start = min(
+                        [n["start"] for n in numbers if n["start"] > num["end"]],
+                        default=len(sentence))
+                    _after = sentence[num["end"]:_next_start]
+                    _fm = re.search(
+                        r"\b(for|by)\s+(" + _OWNER_PHRASE + r")\b", _after)
+                    if _fm and _owner_phrase_valid(_fm.group(2)) and \
+                            (len(_fm.group(2).split()) >= 2
+                             or not _fm.group(2).isupper()) and \
+                            (_fm.group(1) == "for"
+                             or _owner_phrase_is_model(_fm.group(2))):
+                        _for_slug = _owner_phrase_slug(_fm.group(2))
+                        if not _lead or not _owner_slug_equivalent(_for_slug, _lead[-1][1]):
+                            _for_owner = (_for_slug, _fm.group(2), _fm.group(0))
+                    # A possessive immediately before the number
+                    # ("Argon's 50") names the number's owner — the
+                    # lead must not steal it. The machinery's
+                    # baseline helper owns possessives (it maps
+                    # "Argon" to its canonical "gemini-4-argon");
+                    # when the machinery found nothing there, the
+                    # possessive phrase itself is the owner. The
+                    # possessive must be IMMEDIATE (only whitespace
+                    # between "'s" and the number): "Cohere's
+                    # Transcribe 2 scored 4.39%" is Cohere's model
+                    # doing the scoring, not a competing owner.
+                    _poss = None
+                    _before = sentence[max(0, num["start"] - 40):num["start"]]
+                    _pm = re.search(r"(" + _OWNER_PHRASE + r")'s\s*$", _before)
+                    if _pm and _owner_phrase_valid(_pm.group(1)):
+                        _poss = (_owner_phrase_slug(_pm.group(1)),
+                                 _pm.group(1), _pm.group(0))
+                    # The machinery's subject may already be the
+                    # canonical alias of the lead/for-owner
+                    # ("Argon" -> "gemini-4-argon"): keep the
+                    # machinery's form when they are alias-equivalent
+                    # — a trailing-suffix alias is the same system
+                    # under its full name, not a competing owner.
+                    _mach_equiv = lambda _s: bool(subject_display) and \
+                        _owner_slug_equivalent(_s, subject_slug)
+                    _window_ev = sentence[
+                        max(0, num["start"] - 80):num["end"] + 40].strip()
+                    if _for_owner:
+                        if not _mach_equiv(_for_owner[0]):
+                            subject_slug, subject_display, _owner_evidence = _for_owner
+                        elif subject_display:
+                            _owner_evidence = _window_ev
+                    elif _poss:
+                        if not _mach_equiv(_poss[0]):
+                            subject_slug, subject_display, _owner_evidence = _poss
+                        elif subject_display:
+                            _owner_evidence = _window_ev
+                    elif _lead:
+                        if not _mach_equiv(_lead[-1][1]):
+                            subject_slug = _lead[-1][1]
+                            subject_display = _lead[-1][2]
+                            _owner_evidence = _lead[-1][3]
+                        elif subject_display:
+                            _owner_evidence = _window_ev
+                    elif subject_display:
+                        _owner_evidence = _window_ev
             ctx_key, ctx_display = _generic_context_numbers(sentence, num)
             denominator = _generic_denominator(sentence, num["end"], numbers)
             if family == "cost" and not denominator and num.get("currency"):
@@ -5970,7 +7398,11 @@ def extract_generic_quantitative_claims(
                     denominator = tier
             qualifier = _generic_qualifier(sentence, num["start"])
             benchmark = _generic_benchmark(sentence, num["start"])
-            if family == "score":
+            # Subject-attribution build 2026-12-08: a word error rate
+            # is a score for the clause-benchmark refinement (it was
+            # "score" before the family split) — only the key family
+            # changed, not the benchmark handling.
+            if family in _SCORE_FAMILIES:
                 # v1.8.8: a score carries the benchmark its clause
                 # names when the CamelCase detector misses it ("CVE
                 # Rediscovery", "Terminal-Bench-Science"), so it keys
@@ -6041,7 +7473,7 @@ def extract_generic_quantitative_claims(
                 # v1.8.8 line-label fallback: the row's benchmark is
                 # the claim's benchmark.
                 benchmark = line_bench
-            if not benchmark and family in ("score", "uncertainty"):
+            if not benchmark and family in ("score", "uncertainty", "word error rate"):
                 # v1.8.9 (run-20 gap 14): the benchmark may sit in the
                 # sentence that introduced the results, not this one —
                 # "Fable 5.2 scored 71.31%, Sonnet 5.5 scored 70.85%"
@@ -6087,7 +7519,7 @@ def extract_generic_quantitative_claims(
             # claim so the separability check can stack score +
             # uncertainty + rank + source direction instead of
             # collapsing to one verdict.
-            rank = _generic_rank(sentence, num["start"]) if family == "score" else None
+            rank = _generic_rank(sentence, num["start"]) if family in _SCORE_FAMILIES else None
             # v1.8.9 (run-20 gap 10 residual): a board score whose
             # sentence says the board MOVED ("Arena's November 18
             # board moved Neon High to third overall at 1,333") is a
@@ -6098,7 +7530,7 @@ def extract_generic_quantitative_claims(
             revision = False
             revision_cue = ""
             revision_date = ""
-            if family == "score" and re.search(
+            if family in _SCORE_FAMILIES and re.search(
                     r"\b(?:arena|board|leaderboard)\b", sentence, re.I):
                 _rev_m = re.search(
                     r"\b(board\s+moved|updated|revised|revisions?|now\s+at|"
@@ -6121,6 +7553,28 @@ def extract_generic_quantitative_claims(
             # collapse into one benchmark-mismatch group). The
             # benchmark slug rides in the ctx slot, ahead of any
             # context numbers.
+            # Subject-attribution build 2026-12-08: the respectively
+            # pair's own benchmark wins — it is named in the sentence
+            # itself ("... respectively on the Open Universal Arabic
+            # ASR Leaderboard"), ahead of any carried benchmark.
+            if _resp_bench:
+                benchmark = _resp_bench
+            # Subject-attribution build 2026-12-08 (guard G2): a
+            # benchmark is not an owner. If the subject slug equals
+            # the benchmark slug, or the subject display is a phrase
+            # of the benchmark name (or vice versa), the subject IS
+            # the benchmark — clear it ("fleurs" owned the 2.99%
+            # FLEURS average; "asr-leaderboard" owned the 19.96% /
+            # 22.29% Arabic figures).
+            if subject_slug and benchmark:
+                _bench_slug = re.sub(r"[^a-z0-9]+", "-", benchmark.lower()).strip("-")
+                _subj_low = subject_display.lower()
+                _bench_low = benchmark.lower()
+                if (subject_slug == _bench_slug
+                        or re.search(r"\b" + re.escape(_subj_low) + r"\b", _bench_low)
+                        or re.search(r"\b" + re.escape(_bench_low) + r"\b", _subj_low)):
+                    subject_slug, subject_display = "", ""
+                    _owner_evidence = ""
             bench_slug = re.sub(r"[^a-z0-9]+", "-", benchmark.lower()).strip("-") if benchmark else ""
             # v1.8.8, Fix 1: two more identity dimensions ride in the
             # ctx slot. "rel" — the number is a RELATIVE delta ("22%
@@ -6177,9 +7631,64 @@ def extract_generic_quantitative_claims(
                 elif re.search(r"\b(?:whole-vehicle|whole vehicle|overall vehicle|average vehicle|vehicle control)\b",
                                _clause, re.I):
                     lat_marker = "lat=vehicle"
+            # Gaps build 2026-12-10 (Fix 1): a word error rate is
+            # always on a language AND an evaluation setting — an
+            # English 5.22% and a long-form 8.20% are different
+            # claims even when they share a benchmark and an owner
+            # (the subject build's one claims-lost item: both pooled
+            # under one bench-less key and routed to clarification).
+            # Language rides as lang=<slug>, read off the whole
+            # sentence: a sentence states one measurement's language,
+            # and two distinct languages is ambiguous (marker off).
+            # Mandarin/Cantonese collapse over Chinese first.
+            # Setting rides as setting=long-form|short-form, read
+            # off the number's own comma-segment plus any earlier
+            # segment that does not end with a number — a prose
+            # continuation ("across six long-form English datasets,
+            # at 7.77% and 8.20% ...") counts, a completed "Label
+            # value" list item ("Open ASR Leaderboard English
+            # 5.22, ... Long-form 8.20") does not lend its setting
+            # to a later item. A later segment's setting belongs to
+            # that item, never this number. WER only — scores do
+            # not get these markers (Arch to rule on extending
+            # them); the merge's subject-tolerant corroboration
+            # keys on the same ctx slot, so a marker split is a
+            # real split, not a display change.
+            lang_marker = ""
+            setting_marker = ""
+            if family == "word error rate":
+                _langs = {w.lower() for w in
+                          _GENERIC_LANGUAGE_RE.findall(sentence)}
+                if "chinese" in _langs and _langs & {"mandarin", "cantonese"}:
+                    _langs.discard("chinese")
+                if len(_langs) == 1:
+                    lang_marker = f"lang={next(iter(_langs))}"
+                _segs = sentence.split(",")
+                _seg_idx = 0
+                _pos = 0
+                for _i, _seg in enumerate(_segs):
+                    _end = _pos + len(_seg)
+                    if _pos <= num["start"] < _end:
+                        _seg_idx = _i
+                        break
+                    _pos = _end + 1
+                _found_settings = set()
+                for _i, _seg in enumerate(_segs):
+                    if _i > _seg_idx:
+                        break
+                    if _i < _seg_idx and re.search(r"\d\s*$", _seg.strip()):
+                        continue
+                    _low = _seg.lower()
+                    if "long-form" in _low or "long form" in _low:
+                        _found_settings.add("long-form")
+                    if "short-form" in _low or "short form" in _low:
+                        _found_settings.add("short-form")
+                if len(_found_settings) == 1:
+                    setting_marker = f"setting={next(iter(_found_settings))}"
             ctx_parts = ([f"bench={bench_slug}"] if bench_slug else []) + \
                 ([f"effort={effort}"] if effort else []) + \
-                [p for p in (ctx_key, rel_marker, plan_marker, lat_marker) if p]
+                [p for p in (ctx_key, rel_marker, plan_marker, lat_marker,
+                             lang_marker, setting_marker) if p]
             ctx_key = ";".join(ctx_parts)
             denom_key = ""
             if family == "cost" and denominator:
@@ -6235,6 +7744,13 @@ def extract_generic_quantitative_claims(
                 "claim_kind": "generic_quantitative",
                 "subject": subject_slug,
                 "subject_display": subject_display,
+                # Subject-attribution build 2026-12-08 (Arch's brief):
+                # the owner is the subject slug, or "unclear" when no
+                # path bound the number to a system; the evidence is
+                # the text that supports the binding.
+                "owner": subject_slug or "unclear",
+                "owner_evidence": _owner_evidence,
+                "owner_clear": bool(subject_slug),
                 "metric": family,
                 "benchmark": benchmark,
                 "context": context,
@@ -6310,6 +7826,12 @@ def extract_generic_quantitative_claims(
                     re.sub(r"^[-•*]\s+", "", c.get("span", "").strip())[:200] == row["line"][:200]:
                 c["subject"] = subject
                 c["subject_display"] = row["model_display"]
+                # Subject-attribution build 2026-12-08: the upgrade
+                # re-binds the owner with the subject — the row label
+                # is the supporting text.
+                c["owner"] = subject or "unclear"
+                c["owner_evidence"] = row["line"][:200]
+                c["owner_clear"] = bool(subject)
                 c["benchmark"] = bench
                 # v1.8.8: the upgrade changes the identity, so the
                 # metric field must change with it — the sentence loop
@@ -6385,6 +7907,16 @@ def extract_generic_quantitative_claims(
         # extraction yielded only Muse's 73.4. Registering the mint
         # makes the second entry mint its own claim instead.
         _upgraded_claim_ids.add(id(claims[-1]))
+    # Subject-attribution build 2026-12-08: every generic claim
+    # carries an owner. The sentence loop sets it directly; the
+    # multiplier, headline, and table-row passes mint with a subject
+    # only, so fill theirs in here from the subject (or "unclear").
+    # The span is the supporting text for those paths.
+    for c in claims:
+        if "owner" not in c:
+            c["owner"] = c.get("subject", "") or "unclear"
+            c["owner_evidence"] = (c.get("span", "") or "")[:200]
+            c["owner_clear"] = bool(c.get("subject", ""))
     # Anaphora split (RC11 contract fix, R29-01): "Both models
     # scored 76.4" is two claims, one per antecedent model.
     return _split_both_models_claims(claims, text)
@@ -6554,6 +8086,21 @@ def _speed_ratio_checks(multiplier_entries: List[Dict],
         subj_durs = {eff: ds for (s, eff), ds in durations.items() if s == subject}
         base_durs = {eff: ds for (s, eff), ds in durations.items() if s == baseline}
         entry["assertion_status"] = claim.get("assertion_status", "asserted")
+        # Gaps build 2026-12-10 (run-41 gap 2): a non-speed multiplier
+        # ("4x more accurate", "2.8x launch token volume") is not a
+        # speed claim — no measured durations apply to it, so the
+        # duration checks below would misreport it as missing
+        # evidence. It stands unchecked, not confirmed, with the
+        # right reason named.
+        if claim.get("metric", "speed") != "speed":
+            entry["note"] = (
+                f"This multiplier is not a speed claim (it is a "
+                f"{claim.get('metric', 'multiplier')} multiplier) — no "
+                f"measured durations apply to it, so there is nothing "
+                f"to check it against. Uncheckable, not confirmed."
+            )
+            checks.append(entry)
+            continue
         if entry["assertion_status"] != "asserted" or (subject and subject == baseline):
             entry["note"] = "No affirmative comparison between two distinct models to assess."
             checks.append(entry)
@@ -6638,7 +8185,7 @@ def _separability_report(doc_claims: List[List[Dict]],
             if not bench:
                 continue
             slug = re.sub(r"[^a-z0-9]+", "-", bench.lower()).strip("-")
-            if c.get("metric") == "score" and c.get("unit") == "percent":
+            if c.get("metric") in _SCORE_FAMILIES and c.get("unit") == "percent":
                 scores_by_bench.setdefault(slug, []).append({
                     "subject": c.get("subject", ""),
                     "subject_display": c.get("subject_display", ""),
@@ -7050,6 +8597,20 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
             continue
         attached: List[Dict] = []
         for e in list(entity_map[key]):
+            # Subject-attribution build 2026-12-08 (Arch's brief):
+            # an owner-unclear claim attaches by value only when its
+            # sentence is NOT ambiguous about the owner. A sentence
+            # naming two or more systems ("edges out both ElevenLabs
+            # Scribe v3 at 5.38% and Mistral's ... at 5.31%") never
+            # attaches — that is what pinned ElevenLabs' 5.38% on
+            # Mistral (5.38 vs 5.31, 0.07 apart). A sentence naming
+            # zero or one system keeps the merge's unique-value
+            # discipline (the 48.5% "new model" figure, the 60%
+            # fewer-blocks figure). A claim with no owner field is
+            # treated as unclear (fail closed).
+            if e["claim"].get("owner", "unclear") == "unclear" and \
+                    len(_claim_sentence_systems(e["claim"].get("span", ""))) >= 2:
+                continue
             val = e["claim"].get("numeric_value")
             matches = [k for k, es in stated.items()
                        if any(_generic_close(x["claim"].get("numeric_value", 0), val)
@@ -7079,6 +8640,29 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         bench = next((p[6:] for p in parts if p.startswith("bench=")), "")
         rest = ";".join(p for p in parts if not p.startswith("bench="))
         return bench, rest
+
+    def _bench_merge_close(a: float, b: float, raw_a: str, raw_b: str) -> bool:
+        # Subject-attribution build 2026-12-08: a bench-less score
+        # attaches to a benched group by value — but figures stated
+        # to two decimals are precise to ~0.01, so a 0.33 gap is a
+        # real difference, not rounding (run 39: Whisper's 20.29%
+        # attached to the Arabic 19.96% under the >=20 0.5 rule and
+        # aligned as the same figure). Two-decimal figures use the
+        # 0.15-point tolerance; anything else keeps _generic_close
+        # (58.6 <-> 59 index rounding still attaches).
+        def _two_dp(raw: str) -> bool:
+            m = re.search(r"(\d+)\.(\d+)", raw or "")
+            return bool(m) and len(m.group(2)) >= 2
+        if _two_dp(raw_a) and _two_dp(raw_b):
+            return abs(a - b) <= 0.15
+        # Sub-1 figures: a 0.07 gap on a 0.3 figure is a 23%
+        # difference, not rounding — the 0.37pp language-detection
+        # shift attached to the 0.3pp FLEURS gap by the 0.15
+        # absolute rule and wore the FLEURS label. Below 1, use the
+        # 2% relative rule (exact matches still attach).
+        if abs(a) < 1 and abs(b) < 1:
+            return abs(a - b) <= max(abs(a), abs(b)) * 0.02
+        return _generic_close(a, b)
 
     for key in [k for k, es in entity_map.items()
                 if es and es[0]["claim"].get("claim_kind") == "generic_quantitative"]:
@@ -7124,10 +8708,22 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         attached: List[Dict] = []
         renamed: Dict[str, str] = {}
         for e in list(entity_map[key]):
+            # The subject merge's ambiguous-sentence gate does NOT
+            # apply here: a benchmark attachment is guarded by
+            # subject compatibility, the value tolerance, and the
+            # span-slugs guard below — not by the owner. A sentence
+            # naming two systems can still state one figure plainly
+            # ("GPT-6 Cyber ... developed working exploits for 948 —
+            # more than five times the 166 [for GPT-5.6 Sol]"), and
+            # withholding the attachment there loses a genuine
+            # benchmark match (Nov 7: the 948 LPE figure).
             val = e["claim"].get("numeric_value")
             matches = [k for k, es in stated.items()
-                       if any(_generic_close(x["claim"].get("numeric_value", 0), val)
-                              for x in es)]
+                       if any(_bench_merge_close(
+                           x["claim"].get("numeric_value", 0), val,
+                           x["claim"].get("raw_value", ""),
+                           e["claim"].get("raw_value", ""))
+                           for x in es)]
             if len(matches) == 1:
                 # v1.8.8 r2: value proximity alone must not attach a
                 # bench-less score to a benchmark its own sentence
@@ -7138,7 +8734,14 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 # the target is not among them, the entry stands
                 # alone. A sentence naming no benchmark attaches as
                 # before.
-                target_bench = _ctx_bench(matches[0])[0]
+                # (matches[0] is the full entity key — _ctx_bench
+                # takes the key's ctx part, parts[3]. Passing the
+                # whole key returned "" for the bench, so the guard
+                # below blocked EVERY attachment whose sentence named
+                # any benchmark — that is how the 0.3pp FLEURS gap
+                # was lost: Cohere's bench-less 0.3 names FLEURS in
+                # its own sentence and was refused the FLEURS group.)
+                target_bench = _ctx_bench(matches[0].split("|")[3])[0]
                 span_slugs = _span_bench_slugs(e["claim"].get("span", ""))
                 if span_slugs and target_bench not in span_slugs:
                     continue
@@ -7178,6 +8781,56 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
             entity_map[key] = [e for e in entity_map[key] if e not in attached]
             if not entity_map[key]:
                 del entity_map[key]
+
+    # ── Generic-claim owner-alias merge (subject-attribution build
+    # 2026-12-08) ───────────────────────────────────────────────────
+    # Two generic groups that differ ONLY in the subject, where the
+    # subjects are alias-equivalent (one is a trailing-token suffix
+    # of the other — "nano" vs "transcribe-2-nano") and the values
+    # agree within tolerance, are the same claim under two namings
+    # of one system. The merge takes the longer (more specific)
+    # subject, so a source only ever merges INTO a longer-named
+    # target. Exactly one alias target per source group, or the
+    # source stands alone, never guessed. Owner-unclear entries
+    # never merge (they have no owner to alias). A prefix is not a
+    # suffix, so "transcribe-2" never merges into "transcribe-2-nano".
+    for key in [k for k, es in entity_map.items()
+                if es and es[0]["claim"].get("claim_kind") == "generic_quantitative"]:
+        if key not in entity_map:
+            continue
+        parts = key.split("|")
+        if len(parts) != 6 or parts[5] == "unstated":
+            continue
+        src_subject = parts[5]
+        src_entries = list(entity_map[key])
+        if any(e["claim"].get("owner", "unclear") == "unclear"
+               for e in src_entries):
+            continue
+        targets = []
+        for k2, es2 in entity_map.items():
+            if k2 == key or not es2:
+                continue
+            p2 = k2.split("|")
+            if len(p2) != 6 or p2[:5] != parts[:5] or p2[5] == "unstated":
+                continue
+            if not _owner_slug_equivalent(src_subject, p2[5]):
+                continue
+            if len(p2[5].split("-")) <= len(src_subject.split("-")):
+                continue
+            if any(_generic_close(x["claim"].get("numeric_value", 0),
+                                  y["claim"].get("numeric_value", 0))
+                   for x in src_entries for y in es2):
+                targets.append(k2)
+        if len(targets) != 1:
+            continue
+        target = targets[0]
+        target_label = entity_map[target][0]["claim"]["entity_label"]
+        for e in src_entries:
+            e["claim"] = {**e["claim"], "entity_key": target,
+                          "entity_label": target_label,
+                          "owner_merged": True}
+            entity_map[target].append(e)
+        del entity_map[key]
 
     # ── Mapped-claim subject merge (v1.8.7, Arch gate point 2) ─────────
     # A benchmark/pricing claim that states no subject attaches to the
@@ -7249,6 +8902,11 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
     shared_claims: List[Dict] = []
     unique_claims: List[Dict] = []
     conflicts:     List[Dict] = []
+    # Subject-attribution build 2026-12-08 (Arch's brief): generic
+    # claims whose sentence establishes no owner, split out of
+    # multi-doc groups instead of being scored — visible, with value,
+    # source, span, and evidence, never an alignment or a conflict.
+    owner_unclear: List[Dict] = []
     # v1.8.7 fail-closed gate: claims that minted but could not be
     # typed for comparison (bare pricing) — span + reason each.
     unmatched_claims: List[Dict] = []
@@ -7454,6 +9112,51 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 # their non-comparability is structural, not recorded
                 # here. Benchmark variant splits already have
                 # variant_mismatches above.)
+                # Gaps build 2026-12-10 (run-40 gap 2): a pricing
+                # tension note. The per-image rate is unchanged
+                # ($0.034 = $0.034) while the per-request totals
+                # scale with layer count (a four-layer 2K example
+                # $0.2016 vs $0.0504 flat) — "same price" and "4x
+                # the bill" are both true, at different units. When
+                # two values in one key stand in an exact integer
+                # ratio >= 2 and one side's context mentions a layer
+                # while the other's mentions a flat image, the note
+                # says so, so the not_comparable record does not hide
+                # the tension behind the split. The check is pairwise
+                # (a layered total against its flat counterpart),
+                # not max-over-min across the whole key — the key
+                # also holds per-million rates ($30, $15) whose ratio
+                # to a per-image price is meaningless.
+                _tension_note = ""
+                _flat_vals = []
+                for part in partitions.values():
+                    for e in part:
+                        _v = e["claim"]["numeric_value"]
+                        _ctx = e["claim"].get("context", "") or ""
+                        _flat_vals.append((_v, _ctx))
+                _tension_ratio = None
+                for _i, (_va, _ca) in enumerate(_flat_vals):
+                    for _vb, _cb in _flat_vals[_i + 1:]:
+                        if min(_va, _vb) <= 0:
+                            continue
+                        _r = max(_va, _vb) / min(_va, _vb)
+                        if abs(_r - round(_r)) < 1e-9 and round(_r) >= 2 \
+                                and re.search(r"\blayer\b", _ca + " " + _cb, re.I) \
+                                and re.search(r"\bflat\b", _ca + " " + _cb, re.I):
+                            _tension_ratio = round(_r)
+                            break
+                    if _tension_ratio is not None:
+                        break
+                if _tension_ratio is not None:
+                    _tension_note = (
+                        f" Pricing tension: the per-request totals "
+                        f"in this key scale about {_tension_ratio}x "
+                        f"over the per-image rate (layered vs flat "
+                        f"billing) — the unit price is unchanged "
+                        f"while the bill multiplies with layer count. "
+                        f"Same price and a bigger bill are both true, "
+                        f"at different units."
+                    )
                 not_comparable.append({
                     "entity_key":   key,
                     "entity_label": entries[0]["claim"]["entity_label"],
@@ -7476,6 +9179,7 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                         "read as a conflict or an alignment. Each value "
                         "carries its source span (context) so the "
                         "figure can be checked where it was written."
+                        + _tension_note
                     ),
                 })
             for pk, part in partitions.items():
@@ -7613,6 +9317,83 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         # ── Generic-claim group shaping (v1.8.6, P2) ─────────────────────
         is_generic = bool(entries) and entries[0]["claim"].get("claim_kind") == "generic_quantitative"
         if is_generic:
+            # Subject-attribution build 2026-12-08 (Arch's brief):
+            # owner-unclear entries never score. In a multi-doc
+            # group, split them out into the owner_unclear bucket
+            # (visible, with value, source, span, and evidence) and
+            # let only the owner-bound entries compare. A group left
+            # with no bound entries is entirely owner-unclear.
+            # Single-doc groups keep the existing unique handling —
+            # the figure was never going to be compared.
+            _doc_ids_all = {e["doc_idx"] for e in entries}
+            if len(_doc_ids_all) > 1:
+                # A threshold-vs-point group (an "up to" ceiling
+                # against a plain point value) needs BOTH entries in
+                # the group: the downstream threshold logic routes
+                # the pair to clarification (compatible) instead of
+                # aligning or conflicting it. Withholding the
+                # owner-unclear point value would hide the pair
+                # entirely, so the partition does not apply here.
+                _has_threshold = any(
+                    e["claim"].get("qualifier", "") in _CEILING_QUALS | _FLOOR_QUALS
+                    for e in entries)
+                # Delta families (relative improvement,
+                # percentage-point gap) have no single owner by
+                # nature — an unclear owner there is normal, never a
+                # reason to withhold the figure (see
+                # _owner_partition_applies, which also covers
+                # rel-flagged deltas and count-noun families whose
+                # "unstated" is a complete identity). And a claim the
+                # merges ATTACHED (subject_attached /
+                # benchmark_attached / owner_merged) has an owner
+                # established by the merge's unique-value discipline
+                # plus the ambiguous-sentence gate — it scores under
+                # that owner (the 48.5% "new model" figure, the 60%
+                # fewer-blocks figure). Only an unattached
+                # owner-unclear entry the partition covers is
+                # withheld here.
+                # The partition applies only to a MIXED group (bound
+                # entries plus unclear ones): an unclear entry must
+                # not pollute a bound comparison. An entirely
+                # owner-unclear group has no bound comparison to
+                # pollute — it goes through the verdict loop, which
+                # aligns it under "unstated" when the values agree
+                # and routes it to clarification (denominator,
+                # threshold, subject) when they do not; the disown
+                # gate then drops a clarified shared entry into
+                # shared_claims_excluded. That is the pinned
+                # behaviour for the bare table-row score and the
+                # KingBench 33.2/60-vs-100 denominator case.
+                _bound = [e for e in entries
+                          if e["claim"].get("owner", "unclear") != "unclear"]
+                _unclear = [] if (_has_threshold or not _bound) else [e for e in entries
+                            if e["claim"].get("owner", "unclear") == "unclear"
+                            and _owner_partition_applies(e["claim"])
+                            and not e["claim"].get("subject_attached")
+                            and not e["claim"].get("benchmark_attached")
+                            and not e["claim"].get("owner_merged")]
+                if _unclear:
+                    for e in _unclear:
+                        owner_unclear.append({
+                            "entity_key": key,
+                            "entity_label": entries[0]["claim"]["entity_label"],
+                            "value": e["claim"]["numeric_value"],
+                            "unit": e["claim"]["unit"],
+                            "raw": e["claim"]["raw_value"],
+                            "source": _doc_name(e["doc_idx"]),
+                            "span": e["claim"].get("span", ""),
+                            "metric": e["claim"].get("metric", ""),
+                            "benchmark": e["claim"].get("benchmark", ""),
+                            "owner_evidence": e["claim"].get("owner_evidence", ""),
+                            "note": ("Owner unclear: the sentence does not "
+                                     "establish which system this number was "
+                                     "measured on, so it takes no part in "
+                                     "agreement or conflict scoring."),
+                        })
+                    entries = [e for e in entries
+                               if e["claim"].get("owner", "unclear") != "unclear"]
+                    if not entries:
+                        continue
             # (a) Revision guard (v1.8.9, run-20 gap 10 residual): a
             # group holding a revision-marked claim whose values
             # differ is a REVISION, not an agreement — "revised:
@@ -8467,7 +10248,7 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
             # score index — a benchmark score's bench and subject,
             # ignoring the role, so a bare 12.1 and a 12.1% for the
             # same benchmark are recognised as the same figure.
-            if _c.get("metric") == "score" and "bench=" in _kp:
+            if _c.get("metric") in _SCORE_FAMILIES and "bench=" in _kp:
                 _bm = re.search(r"bench=([^;|]+)", _kp)
                 if _bm:
                     _bench_score_docs.setdefault(_bm.group(1), {}).setdefault(_di, []).append(_c)
@@ -8504,8 +10285,13 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
                 r"\brate\b",
                 (_c.get("span", "") or "") + " " + (_c.get("entity_label", "") or ""),
                 re.I)) \
-            or ("bench=" in _fk[0] and _c.get("metric") == "score"
-                and not _is_denominator)
+            or ("bench=" in _fk[0] and _c.get("metric") in _SCORE_FAMILIES
+                and not _is_denominator) \
+            or (_c.get("metric") in _SCORE_FAMILIES
+                and 0 < float(_fk[1]) <= 1.0 and not _is_denominator
+                and re.search(r"\bscore\b",
+                              (_c.get("span", "") or "")
+                              + " " + (_c.get("entity_label", "") or ""), re.I))
         if not _headline:
             continue
         # Tolerance-aware: another doc stating the same figure within
@@ -8667,7 +10453,7 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         # claim with no competing stated subject, or exactly one
         # stated subject for an unstated focal figure); only the role
         # is ignored.
-        if not _multi and _c.get("metric") == "score" and "bench=" in _fk[0]:
+        if not _multi and _c.get("metric") in _SCORE_FAMILIES and "bench=" in _fk[0]:
             _fbm = re.search(r"bench=([^;|]+)", _fk[0])
             _fparts = _fk[0].split("|")
             if _fbm and len(_fparts) == 6:
@@ -8982,10 +10768,47 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         }
         if len(entries) == 1:
             unique_dates.append(entry)
-        elif kind == "date":
+        elif kind in ("date", "month", "month-day"):
+            # Gaps build 2026-12-06 (G9c): a shared month-year date
+            # ("2027-01") is a shared date, not a shared year.
+            # Gaps build 2026-12-10: a shared month-day ("10-09")
+            # is a shared date too — a day, not a year.
             shared_dates.append(entry)
         else:
             shared_years.append(entry)
+
+    # Gaps build 2026-12-10 (run-40 gap 2): shared_years derived
+    # from shared full dates. "2026" appears in all four run-40
+    # docs, but only inside full dates — the year pass never mints
+    # it (a full date's year is part of that date, not a separate
+    # year claim), so shared_years stayed empty even though the
+    # year is genuinely shared. A derived year is added only when
+    # no bare-year claim for that year already exists in
+    # shared_years, and it is marked derived_from so a reader can
+    # tell it is not a bare-year attestation — the year was stated
+    # inside the listed full dates, not on its own.
+    _derived_year_docs: Dict[str, set] = {}
+    _derived_year_dates: Dict[str, List[str]] = {}
+    for _sd in shared_dates:
+        if _sd["kind"] != "date":
+            continue
+        _y = _sd["date_key"][:4]
+        _derived_year_docs.setdefault(_y, set()).update(_sd["found_in"])
+        _derived_year_dates.setdefault(_y, []).append(_sd["date_key"])
+    _existing_years = {e["date_key"] for e in shared_years}
+    for _y in sorted(_derived_year_docs):
+        if _y in _existing_years:
+            continue
+        if len(_derived_year_docs[_y]) < 2:
+            continue
+        shared_years.append({
+            "date_key": _y,
+            "kind": "year",
+            "found_in": sorted(_derived_year_docs[_y]),
+            "raw": sorted(set(_derived_year_dates[_y])),
+            "roles": {},
+            "derived_from": "shared_dates",
+        })
 
     # Follow-up source suggestions, gated (Arch review 2026-11-05,
     # v1.8.1, gap 5): a recommended follow-up source must be traceable
@@ -9265,6 +11088,7 @@ def compare_documents(analyzed_docs: List[Dict]) -> Dict:
         "unique_claims":     unique_claims,
         "conflicts":         conflicts,
         "alignment":         alignment,
+        "owner_unclear":     owner_unclear,
         "unit_mismatches":   unit_mismatches,
         "version_mismatches": version_mismatches,
         "denominator_mismatches": denominator_mismatches,
